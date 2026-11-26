@@ -1,6 +1,6 @@
 # PayDay
 
-A late-invoice reminder tool for freelancers. It stores each invoice, will send a polite reminder before and after the due date, and shows what is still unpaid.
+A late-invoice reminder tl for freelancers. It stores each invoice, will send a polite reminder before and after the due date, and shows what is still unpaid.
 
 ## Status
 

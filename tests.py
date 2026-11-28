@@ -1,4 +1,4 @@
-"""Checks for phases 1 to 6 and Polish 1. Run: python tests.py"""
+"""Checks for phases 1 to 6 and the polish batches. Run: python tests.py"""
 import os
 import tempfile
 from datetime import date, timedelta
@@ -17,9 +17,13 @@ def client(email="owner@example.com"):
     with c.session_transaction() as s:
         s["csrf"] = "t"
     if not rows("SELECT 1 FROM users WHERE email=?", email):
-        post(c, "/signup", email=email, password="correct horse")
-    else:
-        post(c, "/login", email=email, password="correct horse")
+        # Created directly: sign-up is invite-only, and its own tests cover it.
+        db = payday.connect()
+        db.execute("INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+                   (email, payday.generate_password_hash("correct horse"), payday.now()))
+        db.commit()
+        db.close()
+    post(c, "/login", email=email, password="correct horse")
     with c.session_transaction() as s:
         s["csrf"] = "t"  # sign-in issues a fresh token; pin it for the helper
     return c
@@ -37,7 +41,7 @@ def rows(sql, *args):
 
 
 def test_validation():
-    for field, bad in [("amount", "0"), ("amount", "-5"), ("amount", "abc"), ("amount", "NaN"),
+    for field, bad in [("amount", "0"), ("amount", "-5"), ("amount", "abc"), ("amount", "NaN"), ("amount", "Infinity"), ("amount", "1e20"), ("amount", "1e999999"),
                        ("client_email", "not-an-email"), ("due_date", "2026-02-30"), ("client_name", "")]:
         _, errors = payday.parse_invoice({**GOOD, field: bad})
         assert field in errors, (field, bad)
@@ -96,19 +100,23 @@ def anon():
 
 
 def test_signup_and_login():
-    c = anon()
-    assert post(c, "/signup", email="bad", password="longenough").status_code == 400
-    assert post(c, "/signup", email="a@example.com", password="short").status_code == 400
-    assert post(c, "/signup", email="A@Example.com ", password="longenough").status_code == 302
-    assert c.get("/invoices").status_code == 200  # signed in right after sign-up
-    stored = rows("SELECT password_hash FROM users WHERE email='a@example.com'")[0][0]
-    assert "longenough" not in stored and stored.count("$") >= 2  # hashed, never plain
-    assert post(anon(), "/signup", email="a@example.com", password="longenough").status_code == 400  # duplicate
-    other = anon()
-    assert post(other, "/login", email="a@example.com", password="wrong").status_code == 400
-    assert post(other, "/login", email="nobody@example.com", password="whatever").status_code == 400
-    assert c.get("/login").status_code == 302  # already signed in
-    assert post(other, "/login", email="a@example.com", password="longenough").status_code == 302
+    os.environ["PAYDAY_SIGNUP_EMAILS"] = "a@example.com"
+    try:
+        c = anon()
+        assert post(c, "/signup", email="bad", password="longenough").status_code == 400
+        assert post(c, "/signup", email="a@example.com", password="short").status_code == 400
+        assert post(c, "/signup", email="A@Example.com ", password="longenough").status_code == 302
+        assert c.get("/invoices").status_code == 200  # signed in right after sign-up
+        stored = rows("SELECT password_hash FROM users WHERE email='a@example.com'")[0][0]
+        assert "longenough" not in stored and stored.count("$") >= 2  # hashed, never plain
+        assert post(anon(), "/signup", email="a@example.com", password="longenough").status_code == 400  # duplicate
+        other = anon()
+        assert post(other, "/login", email="a@example.com", password="wrong").status_code == 400
+        assert post(other, "/login", email="nobody@example.com", password="whatever").status_code == 400
+        assert c.get("/login").status_code == 302  # already signed in
+        assert post(other, "/login", email="a@example.com", password="longenough").status_code == 302
+    finally:
+        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
 
 
 def test_login_required():
@@ -160,30 +168,6 @@ def test_users_see_only_their_own_invoices():
     post(ben, "/invoices/new", **{**GOOD, "client_name": "Ben Client", "user_id": "1"})
     owner = rows("SELECT u.email FROM invoices i JOIN users u ON u.id=i.user_id WHERE client_name='Ben Client'")[0][0]
     assert owner == "ben@example.com"
-
-
-def test_first_account_adopts_phase_1_invoices():
-    # Fresh database standing in for one created in Phase 1 (invoices, no users).
-    import importlib
-    import sqlite3
-    path = os.path.join(tempfile.mkdtemp(), "old.db")
-    db = sqlite3.connect(path)
-    db.executescript(open(os.path.join(payday.app.root_path, "schema.sql")).read())
-    db.execute("INSERT INTO invoices (client_name, client_email, amount, due_date, created_at, updated_at) "
-               "VALUES ('Old Client', 'o@example.com', 100, '2026-12-01', 'x', 'x')")
-    db.commit()
-    db.close()
-    saved = payday.app.config["DB"]
-    payday.app.config["DB"] = path
-    try:
-        c = anon()
-        post(c, "/signup", email="first@example.com", password="longenough")
-        assert "Old Client" in c.get("/invoices").get_data(as_text=True)
-        c2 = anon()
-        post(c2, "/signup", email="second@example.com", password="longenough")
-        assert "Old Client" not in c2.get("/invoices").get_data(as_text=True)
-    finally:
-        payday.app.config["DB"] = saved
 
 
 # --- Phase 3: reminders ---
@@ -511,12 +495,13 @@ def test_manual_send_is_logged_and_leaves_scheduled_reminders_alone():
     saved = _with_outbox(box)
     try:
         assert post(c, f"/invoices/{inv}/remind").status_code == 302
-        post(c, f"/invoices/{inv}/remind")  # a second manual send is allowed
+        page = c.get(post(c, f"/invoices/{inv}/remind").headers["Location"]).get_data(as_text=True)  # a double-click
     finally:
         payday.smtp_send = saved
-    assert len(box.msgs) == 2 and "friendly reminder" in box.msgs[0].get_content()  # due in the future: the "before" text
+    assert "sent or tried in the last hour" in page
+    assert len(box.msgs) == 1 and "friendly reminder" in box.msgs[0].get_content()  # due in the future: the "before" text
     manual = rows("SELECT * FROM reminders WHERE invoice_id=? AND type='manual'", inv)
-    assert len(manual) == 2 and all(m["status"] == "sent" and m["sent_at"] for m in manual)
+    assert len(manual) == 1 and manual[0]["status"] == "sent" and manual[0]["sent_at"]
     r = _reminders(inv)
     assert r["before_due"]["status"] == "pending" and r["after_due"]["status"] == "pending"
     assert "Manual" in c.get(f"/invoices/{inv}").get_data(as_text=True)
@@ -532,6 +517,10 @@ def test_manual_send_uses_after_text_when_overdue_and_reports_failure():
         payday.smtp_send = saved
     sent = rows("SELECT * FROM reminders WHERE invoice_id=? AND type='manual'", inv)[0]
     assert sent["status"] == "sent"
+    db = payday.connect()  # an hour later, so the next manual send is allowed
+    db.execute("UPDATE reminders SET created_at='2000-01-01T00:00:00+00:00', sent_at='2000-01-01T00:00:00+00:00' WHERE id=?", (sent["id"],))
+    db.commit()
+    db.close()
     saved = _with_outbox(_Outbox(fail=True))
     try:
         page = c.get(post(c, f"/invoices/{inv}/remind").headers["Location"]).get_data(as_text=True)
@@ -800,6 +789,100 @@ def test_message_id_uses_the_sending_domain():
             os.environ.pop(k, None)
             if saved[k] is not None:
                 os.environ[k] = saved[k]
+
+
+# --- Polish 6: audit fixes ---
+
+def test_signup_is_first_account_only_unless_invited():
+    import sqlite3
+    saved_db = payday.app.config["DB"]
+    payday.app.config["DB"] = os.path.join(tempfile.mkdtemp(), "fresh.db")
+    payday.init_db()
+    try:
+        assert post(anon(), "/signup", email="owner@ex.com", password="longenough").status_code == 302  # the first account
+        r = post(anon(), "/signup", email="stranger@ex.com", password="longenough")
+        assert r.status_code == 400 and "by invitation" in r.get_data(as_text=True)
+        os.environ["PAYDAY_SIGNUP_EMAILS"] = " Friend@Ex.com , other@ex.com"
+        assert post(anon(), "/signup", email="friend@ex.com", password="longenough").status_code == 302  # invited
+        assert post(anon(), "/signup", email="stranger@ex.com", password="longenough").status_code == 400
+        db = sqlite3.connect(payday.app.config["DB"])
+        assert sorted(r[0] for r in db.execute("SELECT email FROM users")) == ["friend@ex.com", "owner@ex.com"]
+        db.close()
+    finally:
+        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
+        payday.app.config["DB"] = saved_db
+
+
+def test_invite_list_also_guards_the_first_account():
+    saved_db = payday.app.config["DB"]
+    payday.app.config["DB"] = os.path.join(tempfile.mkdtemp(), "fresh2.db")
+    payday.init_db()
+    os.environ["PAYDAY_SIGNUP_EMAILS"] = "owner@ex.com"
+    try:
+        assert post(anon(), "/signup", email="early-stranger@ex.com", password="longenough").status_code == 400
+        assert post(anon(), "/signup", email="owner@ex.com", password="longenough").status_code == 302
+    finally:
+        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
+        payday.app.config["DB"] = saved_db
+
+
+def test_five_wrong_passwords_lock_that_email_for_15_minutes():
+    client("lock@example.com")  # creates the account
+    c = anon()
+    for _ in range(5):
+        assert "do not match" in post(c, "/login", email="lock@example.com", password="nope").get_data(as_text=True)
+    r = post(c, "/login", email="lock@example.com", password="correct horse")  # right password, still locked
+    assert r.status_code == 400 and "Too many wrong passwords" in r.get_data(as_text=True)
+    assert post(anon(), "/login", email="other-user@example.com", password="x").status_code == 400  # others unaffected
+    assert "Too many" not in post(anon(), "/login", email="nobody-here@example.com", password="x").get_data(as_text=True)
+    db = payday.connect()  # 16 minutes later
+    db.execute("UPDATE login_failures SET at='2000-01-01T00:00:00+00:00' WHERE email='lock@example.com'")
+    db.commit()
+    db.close()
+    assert post(anon(), "/login", email="lock@example.com", password="correct horse").status_code == 302
+    assert rows("SELECT * FROM login_failures WHERE email='lock@example.com'") == []  # cleared on success
+
+
+def test_unknown_emails_lock_the_same_way():
+    for _ in range(5):
+        post(anon(), "/login", email="ghost@example.com", password="x")
+    assert "Too many wrong passwords" in post(anon(), "/login", email="ghost@example.com", password="x").get_data(as_text=True)
+
+
+def test_crash_mid_send_is_never_resent_and_shows_as_unknown():
+    c = client("crash@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    _make_due(inv)
+
+    def dies(msg):
+        raise SystemExit("killed mid-send")  # gets past `except Exception`, like a real crash
+
+    saved = _with_outbox(dies)
+    try:
+        payday.send_due_reminders(at=T0)
+        assert False, "the crash should propagate"
+    except SystemExit:
+        pass
+    finally:
+        payday.smtp_send = saved
+    r = _reminders(inv)["before_due"]
+    assert r["status"] == "failed" and r["last_error"] == payday.IN_FLIGHT
+    box = _Outbox()
+    assert _run(box, _at(5)) == (0, 0) and box.msgs == []  # never resent
+    assert "May not have gone out" in c.get("/dashboard").get_data(as_text=True)
+    page = c.get(f"/invoices/{inv}").get_data(as_text=True)
+    assert "may or may not have gone out" in page and "Error: PayDay stopped" not in page
+    # Saving the invoice (same values), reopening paths and time-zone changes must not requeue it either.
+    post(c, f"/invoices/{inv}/edit", **{**GOOD, "client_name": "Rem", "due_date": "2099-06-10"})
+    post(c, "/settings", **{**SETTINGS, "time_zone": "Europe/London"})
+    assert _run(box, _at(6)) == (0, 0) and box.msgs == []
+    assert _reminders(inv)["before_due"]["last_error"] == payday.IN_FLIGHT
+
+
+def test_secret_key_lives_next_to_the_database():
+    path = payday.app.config["DB"] + ".key"
+    assert os.path.exists(path) and len(open(path).read()) == 64
+    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
 
 
 if __name__ == "__main__":

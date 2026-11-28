@@ -57,3 +57,10 @@ CREATE TABLE IF NOT EXISTS reminder_attempts (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS reminder_attempts_by_reminder ON reminder_attempts (reminder_id);
+
+-- Wrong passwords, per typed email, for the sign-in limit. Old rows are deleted as new ones arrive.
+CREATE TABLE IF NOT EXISTS login_failures (
+  email TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_failures_by_email ON login_failures (email, at);

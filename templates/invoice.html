@@ -41,8 +41,9 @@
     {%- elif r.status == "pending" and r.scheduled_for <= now_iso %}Due now, goes out at the next run
     {%- elif r.status == "pending" %}Scheduled for {{ r.scheduled_for|local }}
     {%- elif r.status == "cancelled" %}Cancelled, was scheduled for {{ r.scheduled_for|local }}
+    {%- elif r.last_error == in_flight %}<span class="tag coral">Unknown</span> PayDay stopped while sending this, so it may or may not have gone out. Check your Sent folder, then use Send reminder now if needed.
     {%- else %}<span class="tag coral">Failed</span> after {{ r.attempts }} attempts. Check your email settings, then use Send reminder now.{% endif %}
-    {%- if r.last_error %}<br><small>{{ "Note" if r.status == "cancelled" else "Error" }}: {{ r.last_error }}</small>{% endif %}</dd>
+    {%- if r.last_error and r.last_error != in_flight %}<br><small>{{ "Note" if r.status == "cancelled" else "Error" }}: {{ r.last_error }}</small>{% endif %}</dd>
   {% endfor %}
 </dl>
 {% else %}

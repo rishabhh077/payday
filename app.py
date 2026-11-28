@@ -11,7 +11,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 from time import sleep
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from zoneinfo import ZoneInfo, available_timezones
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
@@ -23,10 +23,18 @@ app.config["DB"] = os.environ.get("PAYDAY_DB", os.path.join(app.root_path, "payd
 
 
 def _secret_key():
-    path = os.path.join(app.root_path, ".secret_key")
+    """Kept next to the database, so it survives restarts and sits in a folder the app can write (/data in Docker)."""
+    path = app.config["DB"] + ".key"
     if not os.path.exists(path):
-        with open(path, "w") as f:
+        tmp = f"{path}.{os.getpid()}"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(secrets.token_hex(32))
+        try:
+            os.link(tmp, path)  # atomic: if two workers start together, the first key wins and both read it
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp)
     with open(path) as f:
         return f.read()
 
@@ -111,6 +119,13 @@ app.jinja_env.globals["csrf_field"] = csrf_field
 
 PUBLIC = {"login", "signup", "static"}
 MIN_PASSWORD = 8
+LOGIN_LIMIT, LOGIN_WINDOW = 5, timedelta(minutes=15)
+
+
+def signup_emails():
+    """PAYDAY_SIGNUP_EMAILS: who may create an account (comma-separated). Unset: only the very first account."""
+    raw = os.environ.get("PAYDAY_SIGNUP_EMAILS")
+    return None if raw is None else {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
 @app.before_request
@@ -141,6 +156,8 @@ def sign_in(user_id):
     session["uid"] = user_id
 
 
+CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."
+
 # Checked against when the email is unknown, so the response time does not reveal which emails exist.
 DUMMY_HASH = generate_password_hash("not-a-real-password")
 
@@ -158,6 +175,9 @@ def signup():
             errors["email"] = "Enter an email address, like name@example.com."
         if len(password) < MIN_PASSWORD:
             errors["password"] = f"Use at least {MIN_PASSWORD} characters."
+        invited = signup_emails()
+        if not errors and invited is not None and v["email"] not in invited:
+            errors["email"] = CLOSED
         if not errors:
             db = get_db()
             try:
@@ -167,9 +187,12 @@ def signup():
             except sqlite3.IntegrityError:
                 errors["email"] = "That email already has an account. Sign in instead."
             else:
-                # Invoices entered in Phase 1 have no owner; the first account adopts them.
-                if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1:
-                    db.execute("UPDATE invoices SET user_id = ? WHERE user_id IS NULL", (user_id,))
+                # No invite list: only the first account. Counted after the insert, inside the write lock, so two
+                # people signing up at once cannot both become "first".
+                if invited is None and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
+                    db.rollback()
+                    errors["email"] = CLOSED
+            if not errors:
                 db.commit()
                 sign_in(user_id)
                 flash("Welcome to PayDay.")
@@ -184,12 +207,25 @@ def login():
     error, email = None, ""
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
-        user = get_db().execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        ok = check_password_hash(user["password_hash"] if user else DUMMY_HASH, request.form.get("password", ""))
-        if user and ok:
-            sign_in(user["id"])
-            return redirect(safe_next(request.form.get("next") or request.args.get("next")))
-        error = "That email and password do not match."
+        db = get_db()
+        since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
+        # Counted per typed email, known or not, so the lockout does not reveal which emails have accounts.
+        # shortcut: anyone can lock a real user out for 15 minutes by typing wrong passwords; add a per-IP
+        # limit at the proxy if that becomes a nuisance.
+        if db.execute("SELECT COUNT(*) FROM login_failures WHERE email=? AND at > ?", (email, since)).fetchone()[0] >= LOGIN_LIMIT:
+            error = "Too many wrong passwords. Wait 15 minutes, then try again."
+        else:
+            user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+            ok = check_password_hash(user["password_hash"] if user else DUMMY_HASH, request.form.get("password", ""))
+            if user and ok:
+                db.execute("DELETE FROM login_failures WHERE email=?", (email,))
+                db.commit()
+                sign_in(user["id"])
+                return redirect(safe_next(request.form.get("next") or request.args.get("next")))
+            db.execute("DELETE FROM login_failures WHERE at <= ?", (since,))  # keeps the table small
+            db.execute("INSERT INTO login_failures (email, at) VALUES (?, ?)", (email, now()))
+            db.commit()
+            error = "That email and password do not match."
     return render_template("login.html", email=email, error=error,
                            next=request.form.get("next") or request.args.get("next") or ""), 400 if error else 200
 
@@ -216,6 +252,7 @@ def fmt_date(iso, fmt="%d %b %Y"):
 # --- validation (F6) --------------------------------------------------------
 
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MAX_AMOUNT = 10**13 - 1  # in minor units: 99,999,999,999.99, far inside SQLite's integer range
 FIELDS = ("client_name", "client_email", "amount", "currency", "description", "due_date")
 
 
@@ -229,11 +266,14 @@ def parse_invoice(form):
         errors["client_email"] = "Enter an email address, like name@example.com."
     try:
         minor = int((Decimal(v["amount"]) * 100).to_integral_value())
-        if minor <= 0:
-            raise InvalidOperation
-        v["amount"] = minor
-    except (InvalidOperation, ValueError):
+    except (ArithmeticError, ValueError):  # covers bad text, NaN, Infinity and decimal overflow
+        minor = 0
+    if minor <= 0:
         errors["amount"] = "Enter an amount greater than zero, like 12500 or 12500.50."
+    elif minor > MAX_AMOUNT:
+        errors["amount"] = "That amount is too large. The most PayDay accepts is 99,999,999,999.99."
+    else:
+        v["amount"] = minor
     v["currency"] = (v["currency"] or "INR").upper()
     if not re.fullmatch(r"[A-Z]{3}", v["currency"]):
         errors["currency"] = "Use a three-letter currency code, like INR."
@@ -265,8 +305,8 @@ def sync_reminders(db, invoice_id, due_date, tz):
     for kind in REMINDER_DAYS:
         want = schedule_for(due_date, kind, tz)
         row = db.execute("SELECT * FROM reminders WHERE invoice_id=? AND type=?", (invoice_id, kind)).fetchone()
-        if row and row["status"] == "sent":
-            continue
+        if row and (row["status"] == "sent" or row["last_error"] == IN_FLIGHT):
+            continue  # sent, or may have been sent: never put it back in the queue
         if row is None:
             if want:
                 db.execute("INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) VALUES (?,?,?,?)",
@@ -400,6 +440,7 @@ def log_attempt(db, reminder_id, at, to_addr, error):
                (reminder_id, at, to_addr, "failed" if error else "sent", error[:500] if error else None))
 
 
+IN_FLIGHT = "PayDay stopped while sending this reminder, so it may or may not have gone out."
 MAX_ATTEMPTS = 3  # R6: the first try plus two retries
 RETRY_DELAY = timedelta(hours=1)
 
@@ -419,9 +460,10 @@ def send_due_reminders(db=None, at=None, only_id=None):
             "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (? IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
         for r in due:
-            # Claim the row first, so two overlapping runs cannot both send it.
-            claimed = db.execute("UPDATE reminders SET attempts=attempts+1 WHERE id=? AND status='pending' AND attempts=?",
-                                 (r["id"], r["attempts"])).rowcount
+            # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until
+            # the outcome is recorded: if the process dies mid-send, it stays on the dashboard and is never resent.
+            claimed = db.execute("UPDATE reminders SET attempts=attempts+1, status='failed', last_error=? "
+                                 "WHERE id=? AND status='pending' AND attempts=?", (IN_FLIGHT, r["id"], r["attempts"])).rowcount
             db.commit()
             if not claimed:
                 continue
@@ -450,7 +492,8 @@ def send_due_reminders(db=None, at=None, only_id=None):
                     log.error("reminder failed for good: invoice=%s type=%s attempts=%s error=%s", r["invoice_id"], r["type"], tries, e)
                 else:
                     retry_at = (datetime.fromisoformat(t) + RETRY_DELAY).isoformat(timespec="seconds")
-                    db.execute("UPDATE reminders SET scheduled_for=?, last_error=? WHERE id=?", (retry_at, str(e)[:500], r["id"]))
+                    db.execute("UPDATE reminders SET status='pending', scheduled_for=?, last_error=? WHERE id=?",
+                               (retry_at, str(e)[:500], r["id"]))
                     log.warning("reminder failed, retrying at %s: invoice=%s type=%s attempt=%s error=%s", retry_at, r["invoice_id"], r["type"], tries, e)
                 db.commit()
                 failed += 1
@@ -653,6 +696,9 @@ def delete(invoice_id):
     return redirect(url_for("invoices"))
 
 
+MANUAL_GAP = timedelta(hours=1)
+
+
 @app.post("/invoices/<int:invoice_id>/remind")
 def remind(invoice_id):
     """R7: send a reminder now. Logged and retried like any other."""
@@ -660,8 +706,16 @@ def remind(invoice_id):
     if inv["status"] != "open":
         abort(400)
     db, t = get_db(), now()
-    rid = db.execute("INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) VALUES (?, 'manual', ?, ?)",
-                     (invoice_id, t, t)).lastrowid
+    hour_ago = (datetime.now(timezone.utc) - MANUAL_GAP).isoformat(timespec="seconds")
+    cur = db.execute(
+        "INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) SELECT ?, 'manual', ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM reminders WHERE invoice_id=? AND "
+        "((type='manual' AND created_at > ?) OR (status='sent' AND sent_at > ?)))",
+        (invoice_id, t, t, invoice_id, hour_ago, hour_ago))
+    if not cur.rowcount:
+        flash("A reminder for this invoice was sent or tried in the last hour. Try again later.")
+        return redirect(url_for("invoice", invoice_id=invoice_id))
+    rid = cur.lastrowid
     db.commit()
     send_due_reminders(db, only_id=rid)
     row = db.execute("SELECT status, last_error FROM reminders WHERE id=?", (rid,)).fetchone()
@@ -675,7 +729,7 @@ def remind(invoice_id):
 
 @app.context_processor
 def inject_mode():
-    return {"live_mode": live_mode()}
+    return {"live_mode": live_mode(), "in_flight": IN_FLIGHT}
 
 
 SAMPLE = ("Kavya Rao", "48,000.00", "INR", "20 Nov 2026")  # what the settings preview fills in

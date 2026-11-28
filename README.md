@@ -23,6 +23,8 @@ Notes on sending:
 - A reminder is sent only if it is pending, its time has come and the invoice is still open. Each one is claimed before sending, so overlapping runs cannot send it twice.
 - Every send attempt, successful or not, is logged with its time, the address it went to, and any error. The invoice page lists them under "Send history", newest first. History starts from the moment this was added; earlier sends have no entries.
 - A failed send is tried again an hour later, up to 3 attempts in all. After the third failure the reminder is marked `failed`, with the error shown on the invoice page and on the dashboard. Marking the invoice paid or archiving it stops any retries.
+- "Send reminder now" works once per invoice per hour. It is also refused within an hour of any reminder going out for that invoice, so a double-click never sends twice.
+- If PayDay stops in the middle of sending (a crash or a restart), that reminder is never resent automatically. It shows on the dashboard as "may not have gone out", so you can check your Sent folder and resend by hand.
 - The run prints how many attempts failed. It exits with an error code when any did, so cron can alert you.
 - The dashboard (the page you land on after signing in) lists reminders that failed for good, the overdue invoices, and your unpaid and overdue totals.
 - With no SMTP settings, every due reminder fails with "SMTP is not configured" and ends up `failed` after 3 attempts. Set the variables before the first run.
@@ -33,7 +35,8 @@ Notes on accounts:
 - Every page needs sign-in except sign up and sign in.
 - Someone else's invoice returns "not found", the same as one that does not exist.
 - Passwords are stored hashed, and must be at least 8 characters.
-- Invoices entered in Phase 1 have no owner. The first account created takes them over.
+- **Sign-up is invite-only.** Without `PAYDAY_SIGNUP_EMAILS`, only the very first account can be created. Set it to a comma-separated list of emails to let those people sign up; when it is set, it applies to the first account too, so a stranger cannot claim a fresh server first.
+- Five wrong passwords for one email lock sign-in for that email for 15 minutes. This counts unknown emails too, so it does not reveal who has an account. Anyone can trigger it for a known email, so it can lock a real user out for 15 minutes.
 - Dates use the signed-in user's time zone (default Asia/Kolkata).
 
 Notes on settings and reminder text:
@@ -66,12 +69,12 @@ PayDay needs one process for the website and one job that sends reminders. The d
 ```bash
 docker build -t payday .
 docker run -d --name payday -p 8000:8000 -v payday-data:/data \
-  -e SECRET_KEY="$(openssl rand -hex 32)" -e PAYDAY_HTTPS=1 \
+  -e PAYDAY_SIGNUP_EMAILS=you@example.com -e PAYDAY_HTTPS=1 \
   -e SMTP_HOST=smtp.gmail.com -e SMTP_USER=you@gmail.com -e SMTP_PASSWORD=your-app-password \
   payday
 ```
 
-- Keep `SECRET_KEY` the same between runs, or everyone is signed out on each restart. `PAYDAY_HTTPS=1` marks the session cookie secure; only set it when the site is served over https (put a reverse proxy such as Caddy or nginx in front for that).
+- The key that signs sign-in cookies is created on first start, next to the database (`/data/payday.db.key` in Docker), and kept across restarts. You can set `SECRET_KEY` instead; keep it the same between runs, or everyone is signed out on each restart. `PAYDAY_HTTPS=1` marks the session cookie secure; only set it when the site is served over https (put a reverse proxy such as Caddy or nginx in front for that).
 - The database lives in the `payday-data` volume.
 - Reminders are sent by the app itself every 10 minutes, so no cron is needed. Run one copy of the container.
 

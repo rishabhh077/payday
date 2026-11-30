@@ -1,4 +1,6 @@
 """PayDay: invoices, accounts, reminders, sending, safety, settings. Polish 1 adds an in-app scheduler and a late-reminder guard."""
+import getpass
+import hashlib
 import logging
 import os
 import re
@@ -7,6 +9,7 @@ import smtplib
 import sqlite3
 import sys
 import threading
+from contextlib import closing
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 from time import sleep
@@ -128,14 +131,22 @@ def signup_emails():
     return None if raw is None else {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
+def pw_fingerprint(password_hash):
+    """What the cookie remembers of the password, without any of the real hash."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+
+
 @app.before_request
 def load_user():
     g.user = None
     uid = session.get("uid")
     if uid:
         g.user = get_db().execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-        if not g.user:
-            session.pop("uid", None)  # account no longer exists
+        # The cookie carries a fingerprint of the password hash it was issued for, so changing or resetting the
+        # password signs out every other session.
+        if not g.user or session.get("pw") != pw_fingerprint(g.user["password_hash"]):
+            g.user = None
+            session.pop("uid", None)  # account gone, or the password changed since this sign-in
     if g.user is None and request.endpoint not in PUBLIC:
         # Secure by default: every route needs a signed-in user unless listed in PUBLIC.
         if request.endpoint is None:
@@ -154,6 +165,7 @@ def safe_next(target):
 def sign_in(user_id):
     session.clear()  # new session on every sign-in, with a fresh CSRF token
     session["uid"] = user_id
+    session["pw"] = pw_fingerprint(get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0])
 
 
 CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."
@@ -200,6 +212,21 @@ def signup():
     return render_template("signup.html", v=v, errors=errors), 400 if errors else 200
 
 
+def locked_out(db, email):
+    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
+    return db.execute("SELECT COUNT(*) FROM login_failures WHERE email=? AND at > ?", (email, since)).fetchone()[0] >= LOGIN_LIMIT
+
+
+def record_failure(db, email):
+    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
+    db.execute("DELETE FROM login_failures WHERE at <= ?", (since,))  # keeps the table small
+    db.execute("INSERT INTO login_failures (email, at) VALUES (?, ?)", (email, now()))
+    db.commit()
+
+
+LOCKED = "Too many wrong passwords. Wait 15 minutes, then try again."
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if g.user:
@@ -208,12 +235,11 @@ def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         db = get_db()
-        since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
         # Counted per typed email, known or not, so the lockout does not reveal which emails have accounts.
         # shortcut: anyone can lock a real user out for 15 minutes by typing wrong passwords; add a per-IP
         # limit at the proxy if that becomes a nuisance.
-        if db.execute("SELECT COUNT(*) FROM login_failures WHERE email=? AND at > ?", (email, since)).fetchone()[0] >= LOGIN_LIMIT:
-            error = "Too many wrong passwords. Wait 15 minutes, then try again."
+        if locked_out(db, email):
+            error = LOCKED
         else:
             user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
             ok = check_password_hash(user["password_hash"] if user else DUMMY_HASH, request.form.get("password", ""))
@@ -222,9 +248,7 @@ def login():
                 db.commit()
                 sign_in(user["id"])
                 return redirect(safe_next(request.form.get("next") or request.args.get("next")))
-            db.execute("DELETE FROM login_failures WHERE at <= ?", (since,))  # keeps the table small
-            db.execute("INSERT INTO login_failures (email, at) VALUES (?, ?)", (email, now()))
-            db.commit()
+            record_failure(db, email)
             error = "That email and password do not match."
     return render_template("login.html", email=email, error=error,
                            next=request.form.get("next") or request.args.get("next") or ""), 400 if error else 200
@@ -769,18 +793,82 @@ def settings():
             flash("Settings saved.")
             return redirect(url_for("settings"))
     else:
-        v = {"name": u["name"], "time_zone": u["time_zone"], **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
+        v = saved_settings(db, u)
+    return render_settings(v, errors)
+
+
+def saved_settings(db, u):
+    return {"name": u["name"], "time_zone": u["time_zone"], **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
+
+
+def render_settings(v, errors, pw_errors=None):
     shown = {k: v[k] or DEFAULT_TEMPLATES[k] for k in TEMPLATE_KINDS}
     previews = {k: fill(shown[k], *SAMPLE) for k in TEMPLATE_KINDS}
-    return render_template("settings.html", v=v, errors=errors, previews=previews, zones=sorted(available_timezones()),
-                           variables=VARIABLES, live=live_mode()), 400 if errors else 200
+    return render_template("settings.html", v=v, errors=errors, pw_errors=pw_errors or {}, previews=previews,
+                           zones=sorted(available_timezones()), variables=VARIABLES,
+                           live=live_mode()), 400 if errors or pw_errors else 200
 
+
+@app.route("/settings/password", methods=["POST"])
+def change_password():
+    db, u = get_db(), g.user
+    new, errors = request.form.get("new_password", ""), {}
+    # Shares the sign-in lockout, so a stolen cookie cannot be used to guess the current password.
+    if locked_out(db, u["email"]):
+        errors["current_password"] = LOCKED
+    elif not check_password_hash(u["password_hash"], request.form.get("current_password", "")):
+        record_failure(db, u["email"])
+        errors["current_password"] = "That is not your current password."
+    if len(new) < MIN_PASSWORD:
+        errors["new_password"] = f"Use at least {MIN_PASSWORD} characters."
+    elif new != request.form.get("new_password_again", ""):
+        errors["new_password_again"] = "The two new passwords do not match."
+    if errors:
+        return render_settings(saved_settings(db, u), {}, errors)
+    db.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new), u["id"]))
+    db.commit()
+    sign_in(u["id"])  # this browser stays signed in; every other session is now signed out
+    flash("Password changed.")
+    return redirect(url_for("settings"))
+
+
+def reset_password(email, password):
+    """Set a new password and clear the email's failed sign-ins. Returns False if there is no such account."""
+    if len(password) < MIN_PASSWORD:
+        raise ValueError(f"Use at least {MIN_PASSWORD} characters.")
+    email, db = email.strip().lower(), connect()
+    try:
+        done = db.execute("UPDATE users SET password_hash=? WHERE email=?", (generate_password_hash(password), email)).rowcount
+        db.execute("DELETE FROM login_failures WHERE email=?", (email,))
+        db.commit()
+        return bool(done)
+    finally:
+        db.close()
+
+
+CLI_COMMANDS = {"send-reminders", "reset-password"}
 
 init_db()
-if os.environ.get("PAYDAY_SCHEDULER") == "1":
+# A command-line run is one job; it must not also start the background sender (the Docker image sets PAYDAY_SCHEDULER=1).
+if os.environ.get("PAYDAY_SCHEDULER") == "1" and (sys.argv[1:2] or [""])[0] not in CLI_COMMANDS:
     start_scheduler()
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["reset-password"] and len(sys.argv) == 3:
+        email = sys.argv[2].strip().lower()
+        with closing(connect()) as db:
+            known = db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone()
+        if not known:
+            sys.exit(f"No account for {email}.")
+        password = getpass.getpass("New password: ")
+        if password != getpass.getpass("New password again: "):
+            sys.exit("The two passwords do not match.")
+        try:
+            reset_password(email, password)
+        except ValueError as e:
+            sys.exit(str(e))
+        print(f"Password reset for {email}.")
+        sys.exit(0)
     if sys.argv[1:] == ["send-reminders"]:
         # Run this every few minutes (cron, launchd, or a loop).
         s, f = send_due_reminders()

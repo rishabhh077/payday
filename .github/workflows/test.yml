@@ -27,5 +27,6 @@ jobs:
             sleep 1
           done
           echo "no answer after 30s"; exit 1
+      - run: docker exec payday python app.py backup /data/backup.db
       - if: failure()
         run: docker logs payday

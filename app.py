@@ -8,6 +8,7 @@ import secrets
 import smtplib
 import sqlite3
 import sys
+import tempfile
 import threading
 from contextlib import closing
 from email.message import EmailMessage
@@ -846,7 +847,24 @@ def reset_password(email, password):
         db.close()
 
 
-CLI_COMMANDS = {"send-reminders", "reset-password"}
+def backup(dest):
+    """Copy the live database to `dest`: a consistent snapshot even while the app is writing."""
+    dest = os.path.abspath(dest)
+    if os.path.realpath(dest) in (os.path.realpath(app.config["DB"]), os.path.realpath(app.config["DB"] + ".key")):
+        raise ValueError("That is the live database (or its key file). Choose another file.")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".payday-backup-")  # same folder: os.replace stays atomic
+    os.close(fd)
+    try:
+        with closing(connect()) as src, closing(sqlite3.connect(tmp)) as out:
+            src.backup(out)
+        os.replace(tmp, dest)  # a crash leaves the old backup alone
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+CLI_COMMANDS = {"send-reminders", "reset-password", "backup"}
 
 init_db()
 # A command-line run is one job; it must not also start the background sender (the Docker image sets PAYDAY_SCHEDULER=1).
@@ -854,6 +872,7 @@ if os.environ.get("PAYDAY_SCHEDULER") == "1" and (sys.argv[1:2] or [""])[0] not 
     start_scheduler()
 
 if __name__ == "__main__":
+    # Strict: no arguments starts the dev server; anything else must be a known command with the right arguments.
     if sys.argv[1:2] == ["reset-password"] and len(sys.argv) == 3:
         email = sys.argv[2].strip().lower()
         with closing(connect()) as db:
@@ -869,9 +888,19 @@ if __name__ == "__main__":
             sys.exit(str(e))
         print(f"Password reset for {email}.")
         sys.exit(0)
+    if sys.argv[1:2] == ["backup"] and len(sys.argv) == 3:
+        try:
+            backup(sys.argv[2])
+        except (OSError, ValueError, sqlite3.Error) as e:
+            sys.exit(f"Backup failed: {e}")
+        print(f"Backed up to {sys.argv[2]}.")
+        sys.exit(0)
     if sys.argv[1:] == ["send-reminders"]:
         # Run this every few minutes (cron, launchd, or a loop).
         s, f = send_due_reminders()
         print(f"sent {s}, failed attempts {f} (retried hourly, up to {MAX_ATTEMPTS} tries each)")
         sys.exit(1 if f else 0)
+    if sys.argv[1:]:
+        print("usage: app.py [send-reminders | backup FILE | reset-password EMAIL]", file=sys.stderr)
+        sys.exit(2)
     app.run(debug=True, port=int(os.environ.get("PORT", 5055)))

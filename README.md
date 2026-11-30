@@ -81,3 +81,20 @@ docker run -d --name payday -p 8000:8000 -v payday-data:/data \
 - Reminders are sent by the app itself every 10 minutes, so no cron is needed. Run one copy of the container.
 
 Without Docker: `pip install -r requirements.txt`, then `PAYDAY_SCHEDULER=1 gunicorn --bind 0.0.0.0:8000 --workers 2 app:app`.
+
+### Back up and restore
+
+Everything is in one SQLite file, so a backup is one file. `python app.py backup <file>` takes a consistent copy while the app is running, writes it to a temporary file first and then moves it into place, so a crash never damages the previous backup. It will not overwrite the live database.
+
+- Docker, nightly from the host's cron: `docker exec payday python app.py backup /data/backup.db && docker cp payday:/data/backup.db /somewhere/off/the/volume/payday-$(date +\%F).db`. (Cron treats a bare `%` as a newline, so in a crontab it needs the backslash, as here; in a script write plain `%`.) A copy left inside the volume does not protect you if the volume is lost; keep one somewhere else.
+- Without Docker: `.venv/bin/python app.py backup ~/payday-backup.db`.
+- Restore: stop the app, put the backup in place as `payday.db`, delete any `payday.db-journal` next to it (a leftover one from a crash could be replayed onto the restored file), and start it again. In Docker:
+
+  ```bash
+  docker stop payday && docker run --rm --user root -v payday-data:/data -v "$PWD":/restore payday \
+    sh -c 'cp /restore/payday-YYYY-MM-DD.db /data/payday.db && chown payday /data/payday.db && chmod 600 /data/payday.db && rm -f /data/payday.db-journal' \
+    && docker start payday
+  ```
+
+  This copies as root and hands the file to the `payday` user, so the app can write to it. (`docker cp` would also work but can leave the file owned by root.) The Docker restore is untested; try it once on a spare volume before you need it.
+- The key that signs sign-in cookies sits next to the database as `payday.db.key`. Back it up too (`docker cp payday:/data/payday.db.key /somewhere/off/the/volume/`), or everyone is signed out after a restore.

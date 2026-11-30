@@ -953,6 +953,68 @@ def test_cli_commands_do_not_start_the_scheduler():
     assert "scheduler started" in r.stderr  # the control: a web start still runs it
 
 
+def test_backup_has_everything_and_replaces_the_old_file():
+    import sqlite3
+    c = client("bk@example.com")
+    post(c, "/invoices/new", **GOOD)
+    dest = os.path.join(tempfile.mkdtemp(), "backup.db")
+    open(dest, "w").write("an older backup, not even a database")
+    payday.backup(dest)
+    out = sqlite3.connect(dest)
+    for table in ("users", "invoices", "reminders"):
+        assert out.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == len(rows(f"SELECT 1 FROM {table}")) > 0, table
+    assert out.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    out.close()
+    assert os.listdir(os.path.dirname(dest)) == ["backup.db"]  # no temp file left behind
+
+
+def test_backup_during_an_open_write_is_consistent():
+    import sqlite3
+    before = len(rows("SELECT 1 FROM invoices"))
+    writer = payday.connect()
+    writer.execute("INSERT INTO invoices (user_id, client_name, client_email, amount, currency, description, due_date, status, created_at, updated_at) "
+                   "VALUES (1, 'Uncommitted', 'u@example.com', 100, 'INR', 'x', '2099-01-01', 'open', 'now', 'now')")  # open, uncommitted
+    dest = os.path.join(tempfile.mkdtemp(), "mid.db")
+    try:
+        payday.backup(dest)
+    finally:
+        writer.rollback()
+        writer.close()
+    out = sqlite3.connect(dest)
+    assert out.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == before  # only committed data
+    assert out.execute("SELECT COUNT(*) FROM invoices WHERE client_name='Uncommitted'").fetchone()[0] == 0
+    out.close()
+
+
+def test_backup_refuses_the_live_database():
+    live = payday.app.config["DB"]
+    for target in (live, os.path.join(os.path.dirname(live), ".", os.path.basename(live))):
+        try:
+            payday.backup(target)
+            assert False, "should refuse"
+        except ValueError:
+            pass
+    assert len(rows("SELECT 1 FROM users")) > 0  # still intact
+
+
+def test_backup_command_does_not_start_the_scheduler():
+    import subprocess
+    import sys
+    where = tempfile.mkdtemp()
+    env = {**os.environ, "PAYDAY_SCHEDULER": "1", "PAYDAY_DB": os.path.join(where, "cli.db")}
+    r = subprocess.run([sys.executable, "app.py", "backup", os.path.join(where, "out.db")], env=env, capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=60)
+    assert r.returncode == 0 and "Backed up to" in r.stdout and "scheduler started" not in r.stderr
+    assert os.path.exists(os.path.join(where, "out.db"))
+    r = subprocess.run([sys.executable, "app.py", "backup", os.path.join(where, "cli.db")], env=env, capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=60)
+    assert r.returncode == 1 and "live database" in r.stderr
+    for args in (("backup",), ("backup", "a", "b"), ("reset-password",), ("bakcup", "x")):  # a typo must exit, not start the dev server
+        r = subprocess.run([sys.executable, "app.py", *args], env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=60)
+        assert r.returncode == 2 and "usage: app.py" in r.stderr, args
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

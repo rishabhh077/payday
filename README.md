@@ -97,4 +97,4 @@ Everything is in one SQLite file, so a backup is one file. `python app.py backup
   ```
 
   This copies as root and hands the file to the `payday` user, so the app can write to it. (`docker cp` would also work but can leave the file owned by root.) The Docker restore is untested; try it once on a spare volume before you need it.
-- The key that signs sign-in cookies sits next to the database as `payday.db.key`. Back it up too (`docker cp payday:/data/payday.db.key /somewhere/off/the/volume/`), or everyone is signed out after a restore.
+- The key that signs sign-in cookies sits next to the database as `payday.db.key`. Back it up too (`docker cp payday:/data/payday.db.key /somewhere/off/the/volume/`), or everyone is signed out after a restore. The key is created once, so a one-off copy is enough. Restore it the same way as the database: next to it as `payday.db.key`, owned by `payday` (and `chmod 600`).

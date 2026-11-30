@@ -1,5 +1,6 @@
 """PayDay: invoices, accounts, reminders, sending, safety, settings. Polish 1 adds an in-app scheduler and a late-reminder guard."""
 import getpass
+import hashlib
 import logging
 import os
 import re
@@ -130,15 +131,20 @@ def signup_emails():
     return None if raw is None else {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
+def pw_fingerprint(password_hash):
+    """What the cookie remembers of the password, without any of the real hash."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+
+
 @app.before_request
 def load_user():
     g.user = None
     uid = session.get("uid")
     if uid:
         g.user = get_db().execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-        # The cookie carries the end of the password hash it was issued for, so changing or resetting the
+        # The cookie carries a fingerprint of the password hash it was issued for, so changing or resetting the
         # password signs out every other session.
-        if not g.user or session.get("pw") != g.user["password_hash"][-16:]:
+        if not g.user or session.get("pw") != pw_fingerprint(g.user["password_hash"]):
             g.user = None
             session.pop("uid", None)  # account gone, or the password changed since this sign-in
     if g.user is None and request.endpoint not in PUBLIC:
@@ -159,7 +165,7 @@ def safe_next(target):
 def sign_in(user_id):
     session.clear()  # new session on every sign-in, with a fresh CSRF token
     session["uid"] = user_id
-    session["pw"] = get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0][-16:]
+    session["pw"] = pw_fingerprint(get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0])
 
 
 CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."

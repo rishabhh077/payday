@@ -22,6 +22,15 @@
 </div>
 {% endmacro %}
 
+{% macro pw(name, label, autocomplete) %}
+<div class="field">
+  <label for="{{ name }}">{{ label }}</label>
+  <input type="password" id="{{ name }}" name="{{ name }}" autocomplete="{{ autocomplete }}" required
+    {% if pw_errors.get(name) %}aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}>
+  {% if pw_errors.get(name) %}<p class="error" id="{{ name }}-error">{{ pw_errors[name] }}</p>{% endif %}
+</div>
+{% endmacro %}
+
 {% block main %}
 {% call land("form") %}
 <h1>Settings</h1>
@@ -44,6 +53,18 @@
   {{ text("after_due", "Reminder 1 day after the due date") }}
   <div class="actions">
     <button class="cap">Save settings {{ chip("check") }}</button>
+  </div>
+</form>
+
+<form class="sheet form" method="post" action="{{ url_for('change_password') }}" novalidate>
+  {{ csrf_field() }}
+  <h2>Change password</h2>
+  <p class="hint">Changing it signs you out everywhere else.</p>
+  {{ pw("current_password", "Current password", "current-password") }}
+  {{ pw("new_password", "New password", "new-password") }}
+  {{ pw("new_password_again", "New password again", "new-password") }}
+  <div class="actions">
+    <button class="cap">Change password {{ chip("check") }}</button>
   </div>
 </form>
 {% endblock %}

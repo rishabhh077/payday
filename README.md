@@ -37,6 +37,8 @@ Notes on accounts:
 - Passwords are stored hashed, and must be at least 8 characters.
 - **Sign-up is invite-only.** Without `PAYDAY_SIGNUP_EMAILS`, only the very first account can be created. Set it to a comma-separated list of emails to let those people sign up; when it is set, it applies to the first account too, so a stranger cannot claim a fresh server first.
 - Five wrong passwords for one email lock sign-in for that email for 15 minutes. This counts unknown emails too, so it does not reveal who has an account. Anyone can trigger it for a known email, so it can lock a real user out for 15 minutes.
+- **Change your password** on the Settings page (current password, then the new one twice). It signs you out of every other browser.
+- **Forgotten password:** whoever runs PayDay resets it from the command line: `python app.py reset-password you@example.com` (in Docker: `docker exec -it payday python app.py reset-password you@example.com`). It asks for the new password twice, so it stays out of shell history, and also clears that email's sign-in lockout. It never starts the reminder sender. Everyone signed in with the old password is signed out. There are no emailed reset links.
 - Dates use the signed-in user's time zone (default Asia/Kolkata).
 
 Notes on settings and reminder text:

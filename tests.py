@@ -885,6 +885,74 @@ def test_secret_key_lives_next_to_the_database():
     assert oct(os.stat(path).st_mode & 0o777) == "0o600"
 
 
+def test_change_password():
+    c = client("pw@example.com")
+    other = client("pw@example.com")  # a second browser signed in as the same account
+    form = dict(current_password="correct horse", new_password="battery staple", new_password_again="battery staple")
+    for bad in ({"current_password": "wrong"}, {"new_password_again": "different"}, {"new_password": "short", "new_password_again": "short"}):
+        r = post(c, "/settings/password", **{**form, **bad})
+        assert r.status_code == 400 and 'class="error"' in r.get_data(as_text=True)
+    assert post(c, "/settings/password", **form).status_code == 302
+    assert "Password changed." in c.get("/settings").get_data(as_text=True)
+    assert c.get("/settings").status_code == 200  # this browser stays signed in
+    assert other.get("/settings").status_code == 302  # the old session is signed out
+    fresh = payday.app.test_client()
+    assert post(fresh, "/login", email="pw@example.com", password="correct horse").status_code == 400
+    with fresh.session_transaction() as s:
+        s["csrf"] = "t"
+    assert post(fresh, "/login", email="pw@example.com", password="battery staple").status_code == 302
+
+
+def test_wrong_current_password_counts_toward_the_lockout():
+    c = client("guess@example.com")
+    form = dict(current_password="wrong", new_password="battery staple", new_password_again="battery staple")
+    for _ in range(payday.LOGIN_LIMIT):
+        assert "not your current password" in post(c, "/settings/password", **form).get_data(as_text=True)
+    page = post(c, "/settings/password", **{**form, "current_password": "correct horse"}).get_data(as_text=True)
+    assert "Wait 15 minutes" in page  # even the right password is refused while locked
+    assert check(payday, "guess@example.com", "correct horse")
+
+
+def check(mod, email, password):
+    return mod.check_password_hash(rows("SELECT password_hash FROM users WHERE email=?", email)[0][0], password)
+
+
+def test_reset_password_command():
+    c = client("lost@example.com")
+    guesser = payday.app.test_client()
+    with guesser.session_transaction() as s:
+        s["csrf"] = "t"
+    for _ in range(payday.LOGIN_LIMIT):
+        post(guesser, "/login", email="lost@example.com", password="nope")
+    assert rows("SELECT COUNT(*) FROM login_failures WHERE email='lost@example.com'")[0][0] > 0
+    try:
+        payday.reset_password("lost@example.com", "short")
+        assert False, "too short"
+    except ValueError:
+        pass
+    assert payday.reset_password(" Lost@Example.com ", "a brand new one")
+    assert rows("SELECT COUNT(*) FROM login_failures WHERE email='lost@example.com'")[0][0] == 0
+    assert c.get("/settings").status_code == 302  # the old session is signed out
+    fresh = payday.app.test_client()
+    with fresh.session_transaction() as s:
+        s["csrf"] = "t"
+    assert post(fresh, "/login", email="lost@example.com", password="a brand new one").status_code == 302
+    assert payday.reset_password("nobody@example.com", "a brand new one") is False
+
+
+def test_cli_commands_do_not_start_the_scheduler():
+    import subprocess
+    import sys
+    env = {**os.environ, "PAYDAY_SCHEDULER": "1", "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "cli.db")}
+    run = lambda *args: subprocess.run([sys.executable, "app.py", *args], env=env, capture_output=True, text=True,
+                                       stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=60)
+    r = run("reset-password", "nobody@example.com")
+    assert r.returncode == 1 and "No account for nobody@example.com" in r.stderr and "scheduler started" not in r.stderr
+    r = subprocess.run([sys.executable, "-c", "import app"], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert "scheduler started" in r.stderr  # the control: a web start still runs it
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -827,6 +827,7 @@ def change_password():
     if errors:
         return render_settings(saved_settings(db, u), {}, errors)
     db.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new), u["id"]))
+    db.execute("DELETE FROM login_failures WHERE email=?", (u["email"],))  # like a successful sign-in
     db.commit()
     sign_in(u["id"])  # this browser stays signed in; every other session is now signed out
     flash("Password changed.")

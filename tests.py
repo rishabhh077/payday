@@ -1015,6 +1015,19 @@ def test_backup_command_does_not_start_the_scheduler():
         assert r.returncode == 2 and "usage: app.py" in r.stderr, args
 
 
+def test_successful_password_change_clears_failed_guesses():
+    c = client("pwfix@example.com")
+    for _ in range(4):
+        post(c, "/settings/password", current_password="WRONG", new_password="brandnew123", new_password_again="brandnew123")
+    assert len(rows("SELECT * FROM login_failures WHERE email='pwfix@example.com'")) == 4
+    r = post(c, "/settings/password", current_password="correct horse", new_password="brandnew123", new_password_again="brandnew123")
+    assert r.status_code == 302
+    assert rows("SELECT * FROM login_failures WHERE email='pwfix@example.com'") == []
+    # one mistyped sign-in afterwards no longer locks the account
+    post(anon(), "/login", email="pwfix@example.com", password="typo")
+    assert post(anon(), "/login", email="pwfix@example.com", password="brandnew123").status_code == 302
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

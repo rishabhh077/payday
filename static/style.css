@@ -246,3 +246,7 @@ input[type="file"] { min-height: 0; padding: 10px 12px; border-style: dashed; }
 form.inline { display: inline; margin: 0; }
 .linklike { border: 0; padding: 0; background: none; font: inherit; color: inherit; text-decoration: underline;
   text-underline-offset: 0.2em; cursor: pointer; }
+
+/* Settings: how to install PayDay as an app */
+.install { margin: 12px 0 0; padding-left: 1.2em; }
+.install li { margin-bottom: 8px; }

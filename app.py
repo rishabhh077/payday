@@ -138,6 +138,22 @@ def security_headers(resp):
     return resp
 
 
+# --- installable app ----------------------------------------------------------
+# Served from the site root: a service worker only controls pages at or below its own address.
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return send_file(os.path.join(app.static_folder, "manifest.webmanifest"), mimetype="application/manifest+json",
+                     max_age=3600)
+
+
+@app.get("/sw.js")
+def service_worker():
+    resp = send_file(os.path.join(app.static_folder, "sw.js"), mimetype="text/javascript")
+    resp.headers["Cache-Control"] = "no-cache"  # browsers check for a new version on every visit
+    return resp
+
+
 @app.get("/health")
 def health():
     """For an uptime checker: 200 when the app answers and the database is readable."""
@@ -150,7 +166,7 @@ def health():
 
 # --- accounts ---------------------------------------------------------------
 
-PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health"}
+PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker"}
 CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
 
 

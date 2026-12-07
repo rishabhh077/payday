@@ -1,0 +1,34 @@
+# PayDay on one server: the app, plus Caddy in front for https (free certificates from Let's Encrypt).
+# Run from this folder:  docker compose up -d --build
+# Settings come from deploy/.env (copy .env.example and fill it in). Never commit .env.
+services:
+  payday:
+    build: ..
+    env_file: .env
+    environment:
+      PAYDAY_HTTPS: "1"
+    volumes:
+      - payday-data:/data          # the database, its key and the uploaded invoices
+    restart: unless-stopped
+    expose:
+      - "8000"                     # reachable by Caddy only, not from the internet
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PAYDAY_DOMAIN: ${PAYDAY_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data           # https certificates; keep them, or Let's Encrypt may rate-limit new ones
+      - caddy-config:/config
+    depends_on:
+      - payday
+    restart: unless-stopped
+
+volumes:
+  payday-data:
+  caddy-data:
+  caddy-config:

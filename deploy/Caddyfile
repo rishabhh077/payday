@@ -1,0 +1,5 @@
+# Caddy gets and renews the https certificate for PAYDAY_DOMAIN by itself.
+{$PAYDAY_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy payday:8000
+}

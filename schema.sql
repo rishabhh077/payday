@@ -69,3 +69,13 @@ CREATE TABLE IF NOT EXISTS login_codes (
   used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS login_codes_by_email ON login_codes (email, created_at);
+
+-- The invoice itself (PDF, PNG or JPG, at most 10 MB), attached to every reminder. One per invoice, removed with it.
+CREATE TABLE IF NOT EXISTS invoice_files (
+  invoice_id INTEGER PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL CHECK (mime IN ('application/pdf', 'image/png', 'image/jpeg')),
+  size INTEGER NOT NULL,
+  data BLOB NOT NULL,
+  uploaded_at TEXT NOT NULL
+);

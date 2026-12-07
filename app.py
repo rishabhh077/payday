@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -22,7 +23,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, available_timezones
 
-from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from werkzeug.utils import secure_filename
 from markupsafe import Markup
 
 app = Flask(__name__)
@@ -49,6 +51,8 @@ def _secret_key():
 app.secret_key = os.environ.get("SECRET_KEY") or _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
+MAX_FILE = 10 * 1024 * 1024  # an invoice PDF or photo; email adds about 37%, still well under providers' limits
+app.config["MAX_CONTENT_LENGTH"] = MAX_FILE + 1024 * 1024  # the file plus the rest of the form
 log = logging.getLogger("payday.reminders")
 log.setLevel(logging.INFO)
 if not log.handlers:
@@ -444,6 +448,11 @@ def money(minor):
     return f"{Decimal(minor) / 100:,.2f}"
 
 
+@app.template_filter("filesize")
+def filesize(n):
+    return f"{n / 1024 / 1024:.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
+
+
 @app.template_filter("d")
 def fmt_date(iso, fmt="%d %b %Y"):
     return date.fromisoformat(iso).strftime(fmt)
@@ -454,6 +463,27 @@ def fmt_date(iso, fmt="%d %b %Y"):
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_AMOUNT = 10**13 - 1  # in minor units: 99,999,999,999.99, far inside SQLite's integer range
 FIELDS = ("client_name", "client_email", "amount", "currency", "description", "due_date")
+
+
+# Only these, recognised by their first bytes, never by name or by what the browser claims. SVG and HTML are refused:
+# served from PayDay's own address they could run scripts.
+FILE_TYPES = ((b"%PDF-", "application/pdf", ".pdf"), (b"\x89PNG\r\n\x1a\n", "image/png", ".png"),
+              (b"\xff\xd8\xff", "image/jpeg", ".jpg"))
+
+
+def parse_file(upload):
+    """(file dict or None, error or None) for the invoice form's file field. No file chosen is not an error."""
+    if not upload or not upload.filename:
+        return None, None
+    data = upload.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        return None, "That file is bigger than 10 MB."
+    for magic, mime, ext in FILE_TYPES:
+        if data.startswith(magic):
+            name = re.split(r"[\\/]", upload.filename)[-1]  # last part only, whatever the sender's path style
+            base = os.path.splitext(secure_filename(name))[0][:80] or "invoice"
+            return {"filename": base + ext, "mime": mime, "data": data}, None
+    return None, "Attach a PDF, PNG or JPG file."
 
 
 def parse_invoice(form):
@@ -592,7 +622,7 @@ def sender_domain():
 OPT_OUT = "If you would rather not get these reminders, reply to this email and let me know."
 
 
-def build_message(user, inv, kind, body=None):
+def build_message(user, inv, kind, body=None, attachment=None):
     due = date.fromisoformat(inv["due_date"]).strftime("%d %b %Y")
     amount = money_text(inv["amount"])
     subject = (f"Reminder: invoice of {inv['currency']} {amount} is due on {due}" if kind == "before_due"
@@ -612,6 +642,9 @@ def build_message(user, inv, kind, body=None):
         msg["Subject"] = f"[PayDay test] {subject}"
         msg.set_content(f"PayDay test copy. This would be sent to {inv['client_name']} <{inv['client_email']}>. "
                         f"It was sent to you only.\n\n----\n\n{text}\n\nThanks,\n{sign}\n\n--\n{OPT_OUT}\n")
+    if attachment:
+        maintype, subtype = attachment["mime"].split("/")
+        msg.add_attachment(attachment["data"], maintype=maintype, subtype=subtype, filename=attachment["filename"])
     return msg
 
 
@@ -684,7 +717,9 @@ def send_due_reminders(db=None, at=None, only_id=None):
                 if not user:
                     raise SendError("Invoice has no owner.")
                 kind = template_kind(r["type"], inv, user)
-                msg = build_message(user, inv, kind, template_body(db, user["id"], kind))
+                attachment = db.execute("SELECT filename, mime, data FROM invoice_files WHERE invoice_id=?",
+                                        (inv["id"],)).fetchone()
+                msg = build_message(user, inv, kind, template_body(db, user["id"], kind), attachment)
                 to_addr = msg["To"]
                 smtp_send(msg)
             except Exception as e:  # noqa: BLE001 - any failure must be recorded, never crash the run
@@ -804,6 +839,11 @@ def invoice_form(invoice_id=None):
     errors = {}
     if request.method == "POST":
         v, errors = parse_invoice(request.form)
+        upload, file_error = parse_file(request.files.get("invoice_file"))
+        if file_error:
+            errors["invoice_file"] = file_error
+        elif upload and errors:
+            errors["invoice_file"] = "Choose the file again: browsers forget it when a form comes back with a mistake."
         if not errors:
             db, ts = get_db(), now()
             vals = [v[k] for k in FIELDS]
@@ -816,6 +856,12 @@ def invoice_form(invoice_id=None):
                     "INSERT INTO invoices (client_name, client_email, amount, currency, description, "
                     "due_date, user_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (*vals, g.user["id"], ts, ts)).lastrowid
+            if upload:
+                # shortcut: files live inside the database, so backups and deletes just work; move them to disk or
+                # object storage once the database passes a few GB.
+                db.execute("INSERT OR REPLACE INTO invoice_files (invoice_id, filename, mime, size, data, uploaded_at) "
+                           "VALUES (?,?,?,?,?,?)", (invoice_id, upload["filename"], upload["mime"], len(upload["data"]),
+                                                    upload["data"], ts))
             sync_reminders(db, invoice_id, v["due_date"], user_tz())
             db.commit()
             flash("Invoice saved.")
@@ -825,7 +871,8 @@ def invoice_form(invoice_id=None):
         values = {**dict(inv), "amount": f"{Decimal(inv['amount']) / 100:.2f}"}
     else:
         values = {"currency": "INR"}
-    return render_template("form.html", inv=inv, v=values, errors=errors), 400 if errors else 200
+    has_file = bool(inv and get_db().execute("SELECT 1 FROM invoice_files WHERE invoice_id=?", (invoice_id,)).fetchone())
+    return render_template("form.html", inv=inv, v=values, errors=errors, has_file=has_file), 400 if errors else 200
 
 
 @app.route("/invoices/<int:invoice_id>")
@@ -834,10 +881,39 @@ def invoice(invoice_id):
     inv["days"] = (date.fromisoformat(inv["due_date"]) - date.fromisoformat(today())).days
     reminders = get_db().execute(
         "SELECT * FROM reminders WHERE invoice_id=? ORDER BY scheduled_for", (invoice_id,)).fetchall()
+    attached = get_db().execute("SELECT filename, mime, size FROM invoice_files WHERE invoice_id=?", (invoice_id,)).fetchone()
     history = get_db().execute(
         "SELECT a.*, r.type FROM reminder_attempts a JOIN reminders r ON r.id = a.reminder_id "
         "WHERE r.invoice_id=? ORDER BY a.id DESC", (invoice_id,)).fetchall()
-    return render_template("invoice.html", inv=inv, today=today(), reminders=reminders, history=history, now_iso=now())
+    return render_template("invoice.html", inv=inv, today=today(), reminders=reminders, history=history, now_iso=now(),
+                           attached=attached)
+
+
+@app.get("/invoices/<int:invoice_id>/file")
+def invoice_file(invoice_id):
+    get_invoice(invoice_id)  # the owner only
+    row = get_db().execute("SELECT filename, mime, data FROM invoice_files WHERE invoice_id=?", (invoice_id,)).fetchone()
+    if not row:
+        abort(404)
+    resp = send_file(io.BytesIO(row["data"]), mimetype=row["mime"], download_name=row["filename"])
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@app.post("/invoices/<int:invoice_id>/file/delete")
+def remove_invoice_file(invoice_id):
+    get_invoice(invoice_id)
+    db = get_db()
+    db.execute("DELETE FROM invoice_files WHERE invoice_id=?", (invoice_id,))
+    db.commit()
+    flash("File removed. Reminders go out without it.")
+    return redirect(url_for("invoice", invoice_id=invoice_id))
+
+
+@app.errorhandler(413)
+def too_big(_e):
+    flash("That file is bigger than 10 MB. Nothing was saved.")
+    return redirect(request.path if request.method == "GET" else request.full_path.rstrip("?"))
 
 
 @app.post("/invoices/<int:invoice_id>/paid")

@@ -250,3 +250,6 @@ form.inline { display: inline; margin: 0; }
 /* Settings: how to install PayDay as an app */
 .install { margin: 12px 0 0; padding-left: 1.2em; }
 .install li { margin-bottom: 8px; }
+
+/* Dashboard: reminders are late, so the sender may be off */
+.flash.warn { background: var(--coral); color: var(--ink); padding: 10px 20px; border-radius: 16px; }

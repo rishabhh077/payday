@@ -1259,6 +1259,36 @@ def test_reminders_without_a_file_have_no_attachment():
     assert list(_sent_text(c, _post_invoice(c, "2099-06-10")).iter_attachments()) == []
 
 
+# --- Phase 9: installable app ---
+
+def test_manifest_is_public_and_points_at_real_icons():
+    import json
+    r = anon().get("/manifest.webmanifest")
+    assert r.status_code == 200 and r.mimetype == "application/manifest+json"
+    m = json.loads(r.data)
+    assert m["display"] == "standalone" and m["start_url"] == "/dashboard" and m["scope"] == "/"
+    sizes = {i["sizes"] for i in m["icons"]}
+    assert {"192x192", "512x512"} <= sizes and any(i.get("purpose") == "maskable" for i in m["icons"])
+    for icon in m["icons"]:
+        assert anon().get(icon["src"]).status_code == 200, icon["src"]
+
+
+def test_service_worker_is_served_from_the_root_and_never_caches_private_pages():
+    r = anon().get("/sw.js")
+    assert r.status_code == 200 and r.mimetype == "text/javascript" and r.headers["Cache-Control"] == "no-cache"
+    js = r.get_data(as_text=True)
+    assert 'mode !== "navigate"' in js and "offline.html" in js and "cache.put" not in js  # only the offline page is stored
+    assert anon().get("/static/offline.html").status_code == 200
+
+
+def test_every_page_links_the_app_manifest_and_icons():
+    for page in (anon().get("/login"), client("pwa@example.com").get("/dashboard")):
+        html = page.get_data(as_text=True)
+        assert 'rel="manifest" href="/manifest.webmanifest"' in html and "apple-touch-icon" in html
+        assert 'serviceWorker.register("/sw.js")' in html
+    assert "Install PayDay as an app" in client("pwa@example.com").get("/settings").get_data(as_text=True)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

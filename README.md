@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder.
+Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app.
 
 Notes on reminders:
 
@@ -49,6 +49,14 @@ Notes on settings and reminder text:
 - Each text can use `{client_name}`, `{amount}`, `{currency}` and `{due_date}`. Any other `{word}` is refused when you save. Below each box you see how it reads for an example invoice. Clear a box to go back to the default wording.
 - **Send reminder now** (on an open invoice) sends one straight away, logged like the others, and shown in the invoice's reminder list as "Manual". It uses the "before" wording until the due date has passed, and the "after" wording from then on. A failed manual send is retried like any other.
 - While PayDay is in test mode, every email, manual ones included, goes to your own address and not the client's.
+
+## Install it as an app
+
+PayDay is an installable web app: once it is online over https, people can add it to their phone or computer and it opens in its own window with its own icon. Settings explains how for each device: Share, then "Add to Home Screen" on iPhone; "Install app" in Chrome's menu on Android; the install icon in the address bar on a computer.
+
+- The app needs the internet. Without it, it shows a "No connection" page. Reminders keep going out, because the server sends them, not the device.
+- The service worker (`/sw.js`) only stores that offline page. It never stores invoices or any signed-in page, so nothing private stays on a shared device.
+- The icons are in `static/icons/`. `icon-source.html` is what they were drawn from; render it at 512 x 512 in a browser to change them.
 
 ## Run it
 

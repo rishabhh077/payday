@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#8ED462">
+<title>No connection · PayDay</title>
+<style>
+  :root { --water: #F5F1E4; --land: #8ED462; --ink: #2C2E2A; --ink-2: #55584F; }
+  html { background: var(--water); }
+  body { margin: 0; min-height: 100vh; font: 500 1.0625rem/1.5 "Bricolage Grotesque", "Avenir Next", "Segoe UI", sans-serif; color: var(--ink); }
+  .land { background: var(--land); padding: 72px 24px 56px; border-radius: 0 0 48% 0 / 0 0 22% 0; }
+  h1 { margin: 0 0 12px; font-size: clamp(2.5rem, 9vw, 4.5rem); line-height: 0.95; letter-spacing: -0.04em; }
+  p { margin: 0; max-width: 32ch; }
+  main { padding: 32px 24px; }
+  button { margin-top: 20px; min-height: 44px; padding: 8px 20px; border: 0; border-radius: 999px; background: #F5E211; color: var(--ink); font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+</style>
+</head>
+<body>
+  <div class="land">
+    <h1>No connection</h1>
+    <p>PayDay needs the internet to show your invoices.</p>
+  </div>
+  <main>
+    <p>Your reminders still go out on time: they are sent by the PayDay server, not by this device.</p>
+    <button type="button" onclick="location.reload()">Try again</button>
+  </main>
+</body>
+</html>

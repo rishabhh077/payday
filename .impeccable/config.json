@@ -1,0 +1,23 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "design-system-font",
+        "value": "grotesque\",\"avenir next\",\"segoe ui\",sans-serif",
+        "createdAt": "2026-12-07T14:25:17.576Z",
+        "reason": "false positive: same Bricolage Grotesque stack and fallbacks as body in static/style.css; offline page inlines it because it must work without the stylesheet"
+      },
+      {
+        "rule": "cream-palette",
+        "value": "*",
+        "files": [
+          "static/offline.html"
+        ],
+        "createdAt": "2026-12-07T14:25:17.595Z",
+        "reason": "user confirmed: user chose the Gardens Guide Map world on the decision page, whose water ground is cream #F5F1E4 (DESIGN.md); offline page reuses it"
+      }
+    ]
+  }
+}

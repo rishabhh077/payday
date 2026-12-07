@@ -22,15 +22,6 @@
 </div>
 {% endmacro %}
 
-{% macro pw(name, label, autocomplete) %}
-<div class="field">
-  <label for="{{ name }}">{{ label }}</label>
-  <input type="password" id="{{ name }}" name="{{ name }}" autocomplete="{{ autocomplete }}" required
-    {% if pw_errors.get(name) %}aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}>
-  {% if pw_errors.get(name) %}<p class="error" id="{{ name }}-error">{{ pw_errors[name] }}</p>{% endif %}
-</div>
-{% endmacro %}
-
 {% block main %}
 {% call land("form") %}
 <h1>Settings</h1>
@@ -56,15 +47,12 @@
   </div>
 </form>
 
-<form class="sheet form" method="post" action="{{ url_for('change_password') }}" novalidate>
+<form class="sheet form" method="post" action="{{ url_for('sign_out_everywhere') }}">
   {{ csrf_field() }}
-  <h2>Change password</h2>
-  <p class="hint">Changing it signs you out everywhere else.</p>
-  {{ pw("current_password", "Current password", "current-password") }}
-  {{ pw("new_password", "New password", "new-password") }}
-  {{ pw("new_password_again", "New password again", "new-password") }}
+  <h2>Signed in elsewhere?</h2>
+  <p class="hint">Signs you out on every other phone and computer. You stay signed in here.</p>
   <div class="actions">
-    <button class="cap">Change password {{ chip("check") }}</button>
+    <button class="cap bare line">Sign out everywhere else</button>
   </div>
 </form>
 {% endblock %}

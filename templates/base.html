@@ -28,7 +28,6 @@
   {% else %}
   <nav aria-label="Account">
     <a href="{{ url_for('login') }}" {% if request.endpoint == 'login' %}aria-current="page"{% endif %}>Sign in</a>
-    <a href="{{ url_for('signup') }}" {% if request.endpoint == 'signup' %}aria-current="page"{% endif %}>Create account</a>
   </nav>
   {% endif %}
 </header>

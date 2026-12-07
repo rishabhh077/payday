@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_ui.html" import chip, land %}
+{% block title %}Enter your code{% endblock %}
+
+{% block main %}
+{% call land("form") %}
+<h1>Check your email</h1>
+<p class="lede">If {{ email }} can use this PayDay, a 6-digit code is on its way.</p>
+{% endcall %}
+
+<div class="sheet form">
+  {% if dev_code %}<p class="testmode" role="note">Development mode (PAYDAY_DEV_CODES): your code is <strong>{{ dev_code }}</strong>.</p>{% endif %}
+  <form method="post" novalidate>
+    {{ csrf_field() }}
+    {% if error %}<p class="error form-error" role="alert" id="code-error">{{ error }}</p>{% endif %}
+    <div class="field">
+      <label for="code">Code <span class="hint">It works for 10 minutes</span></label>
+      <input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required autofocus
+        {% if error %}aria-invalid="true" aria-describedby="code-error"{% endif %}>
+    </div>
+    <div class="actions">
+      <button class="cap">Sign in {{ chip("check") }}</button>
+    </div>
+  </form>
+  <form method="post" action="{{ url_for('login') }}" class="actions">
+    {{ csrf_field() }}
+    <input type="hidden" name="email" value="{{ email }}">
+    <button class="cap bare line">Send a new code</button>
+    <a class="cap bare line" href="{{ url_for('login') }}">Use a different email</a>
+  </form>
+</div>
+{% endblock %}

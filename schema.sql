@@ -58,9 +58,14 @@ CREATE TABLE IF NOT EXISTS reminder_attempts (
 );
 CREATE INDEX IF NOT EXISTS reminder_attempts_by_reminder ON reminder_attempts (reminder_id);
 
--- Wrong passwords, per typed email, for the sign-in limit. Old rows are deleted as new ones arrive.
-CREATE TABLE IF NOT EXISTS login_failures (
+-- Sign-in codes sent by email. One row per request, for every typed email (code_hash is NULL when no code was
+-- sent), so the hourly limit looks the same whether or not an account exists. Old rows are deleted as new ones arrive.
+CREATE TABLE IF NOT EXISTS login_codes (
   email TEXT NOT NULL,
-  at TEXT NOT NULL
+  code_hash TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  used INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS login_failures_by_email ON login_failures (email, at);
+CREATE INDEX IF NOT EXISTS login_codes_by_email ON login_codes (email, created_at);

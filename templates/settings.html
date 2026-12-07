@@ -47,6 +47,16 @@
   </div>
 </form>
 
+<section class="sheet form" aria-labelledby="install-heading">
+  <h2 id="install-heading">Install PayDay as an app</h2>
+  <p class="hint">It gets its own icon and window, and works on phones and computers.</p>
+  <ul class="install">
+    <li><strong>iPhone or iPad (Safari):</strong> tap Share, then "Add to Home Screen".</li>
+    <li><strong>Android (Chrome):</strong> tap the three-dot menu, then "Install app" or "Add to Home screen".</li>
+    <li><strong>Computer (Chrome or Edge):</strong> click the install icon at the right end of the address bar.</li>
+  </ul>
+</section>
+
 <form class="sheet form" method="post" action="{{ url_for('sign_out_everywhere') }}">
   {{ csrf_field() }}
   <h2>Signed in elsewhere?</h2>

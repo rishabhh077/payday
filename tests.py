@@ -1156,6 +1156,109 @@ def test_no_password_anywhere():
     assert 'type="password"' not in page and "change_password" not in dir(payday) and "reset_password" not in dir(payday)
 
 
+# --- Phase 8: the invoice file, attached to every reminder ---
+
+PDF = b"%PDF-1.4\n% a tiny test invoice\n%%EOF\n"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+def upload(c, url, data, name, **fields):
+    import io
+    return c.post(url, data={**GOOD, **fields, "_csrf": "t", "invoice_file": (io.BytesIO(data), name)},
+                  content_type="multipart/form-data")
+
+
+def stored_file(inv):
+    got = rows("SELECT filename, mime, size, data FROM invoice_files WHERE invoice_id=?", inv)
+    return got[0] if got else None
+
+
+def test_invoice_file_is_saved_with_a_clean_name_and_served_to_its_owner_only():
+    c = client("file1@example.com")
+    assert upload(c, "/invoices/new", PDF, "../../etc/My Invoice #12.pdf").status_code == 302
+    inv = rows("SELECT MAX(id) FROM invoices")[0][0]
+    f = stored_file(inv)
+    assert f["filename"] == "My_Invoice_12.pdf" and f["mime"] == "application/pdf" and f["data"] == PDF
+    r = c.get(f"/invoices/{inv}/file")
+    assert r.status_code == 200 and r.data == PDF and r.mimetype == "application/pdf"
+    assert "no-store" in r.headers["Cache-Control"]
+    assert "My_Invoice_12.pdf" in c.get(f"/invoices/{inv}").get_data(as_text=True)
+    assert client("file2@example.com").get(f"/invoices/{inv}/file").status_code == 404  # someone else's
+    assert anon().get(f"/invoices/{inv}/file").status_code == 302  # signed out
+
+
+def test_only_real_pdf_png_or_jpg_files_are_accepted():
+    c = client("file3@example.com")
+    for data, name in ((b"just text, not a pdf", "fake.pdf"),
+                       (b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>", "x.svg"),
+                       (b"<html><script>alert(1)</script></html>", "x.html")):
+        r = upload(c, "/invoices/new", data, name, client_name=f"Bad {name}")
+        assert r.status_code == 400 and "Attach a PDF, PNG or JPG" in r.get_data(as_text=True), name
+        assert not rows("SELECT 1 FROM invoices WHERE client_name=?", f"Bad {name}")
+    assert upload(c, "/invoices/new", PNG, "photo.jpeg", client_name="Png named jpeg").status_code == 302
+    inv = rows("SELECT id FROM invoices WHERE client_name='Png named jpeg'")[0][0]
+    assert stored_file(inv)["mime"] == "image/png" and stored_file(inv)["filename"] == "photo.png"  # type from the bytes
+
+
+def test_files_over_10_mb_are_refused_kindly():
+    c = client("file4@example.com")
+    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (11 * 1024 * 1024), "huge.pdf")
+    assert r.status_code == 302 and "/invoices/new" in r.headers["Location"]
+    assert "bigger than 10 MB" in c.get(r.headers["Location"]).get_data(as_text=True)
+    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (10 * 1024 * 1024), "just-over.pdf")
+    assert r.status_code == 400 and "bigger than 10 MB" in r.get_data(as_text=True)
+
+
+def test_a_form_mistake_asks_for_the_file_again():
+    c = client("file5@example.com")
+    r = upload(c, "/invoices/new", PDF, "inv.pdf", amount="0")
+    assert r.status_code == 400 and "Choose the file again" in r.get_data(as_text=True)
+
+
+def test_editing_replaces_the_file_and_it_can_be_removed():
+    c = client("file6@example.com")
+    upload(c, "/invoices/new", PDF, "first.pdf", client_name="Replace me")
+    inv = rows("SELECT id FROM invoices WHERE client_name='Replace me'")[0][0]
+    assert "already has a file" in c.get(f"/invoices/{inv}/edit").get_data(as_text=True)
+    upload(c, f"/invoices/{inv}/edit", PNG, "second.png", client_name="Replace me")
+    assert stored_file(inv)["filename"] == "second.png"
+    post(c, f"/invoices/{inv}/edit", **{**GOOD, "client_name": "Replace me"})  # editing without a file keeps it
+    assert stored_file(inv)["filename"] == "second.png"
+    post(c, f"/invoices/{inv}/file/delete")
+    assert stored_file(inv) is None and c.get(f"/invoices/{inv}/file").status_code == 404
+
+
+def test_deleting_the_invoice_deletes_its_file():
+    c = client("file7@example.com")
+    upload(c, "/invoices/new", PDF, "gone.pdf", client_name="Delete me")
+    inv = rows("SELECT id FROM invoices WHERE client_name='Delete me'")[0][0]
+    post(c, f"/invoices/{inv}/delete")
+    assert stored_file(inv) is None
+
+
+def test_reminders_carry_the_invoice_file():
+    c = client("file8@example.com")
+    upload(c, "/invoices/new", PDF, "inv-42.pdf", client_name="Attach me", due_date="2099-06-10")
+    inv = rows("SELECT id FROM invoices WHERE client_name='Attach me'")[0][0]
+    msg = _sent_text(c, inv)  # a scheduled reminder
+    parts = [p for p in msg.iter_attachments()]
+    assert len(parts) == 1 and parts[0].get_filename() == "inv-42.pdf"
+    assert parts[0].get_content_type() == "application/pdf" and parts[0].get_content() == PDF
+    assert "friendly reminder" in msg.get_body(("plain",)).get_content()
+    box = _Outbox()
+    saved = _with_outbox(box)
+    try:
+        post(c, f"/invoices/{inv}/remind")  # and a manual one
+    finally:
+        payday.smtp_send = saved
+    assert [p.get_filename() for p in box.msgs[0].iter_attachments()] == ["inv-42.pdf"]
+
+
+def test_reminders_without_a_file_have_no_attachment():
+    c = client("file9@example.com")
+    assert list(_sent_text(c, _post_invoice(c, "2099-06-10")).iter_attachments()) == []
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

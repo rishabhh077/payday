@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code.
+Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder.
 
 Notes on reminders:
 
@@ -17,6 +17,7 @@ Notes on sending:
 
 - **Test mode is the default.** Every message goes to the account owner's own address, never the client's. It is marked "[PayDay test]" and names the client it would have gone to.
 - Every reminder ends with a line telling the client they can reply to stop getting reminders. Stopping is done by hand: mark the invoice paid or archive it.
+- **The invoice itself can go with every reminder.** On the invoice form, attach a PDF, PNG or JPG of up to 10 MB. PayDay checks it really is one of those (by its contents, not its name), keeps it with the invoice, shows it on the invoice page, and attaches it to every reminder, scheduled or sent by hand. Choosing a new file replaces the old one; deleting the invoice deletes the file. Files are stored inside the database, so backups include them.
 - **Sending to clients is opt-in.** Set `PAYDAY_SEND_TO_CLIENTS=1` (only that exact value) and reminders go to each invoice's client email, with the freelancer's address as the reply-to and no test marks. The Settings page shows which mode is on. Before turning it on: check the wording on the Settings page, send yourself a few tests first, and for more than a handful of clients use a domain you own with SPF and DKIM set up at your email provider, so messages do not land in spam. Gmail sends from your Gmail address and has daily sending limits.
 - Set these environment variables: `SMTP_HOST`, `SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` (defaults to `SMTP_USER`), `SMTP_SECURITY` (`starttls` by default, or `ssl`, or `none`). For Gmail use `smtp.gmail.com` and an app password.
 - Due reminders are sent by a background job inside the app when `PAYDAY_SCHEDULER=1` is set (the Docker image sets it). It runs every 10 minutes, or every `PAYDAY_SEND_EVERY_MINUTES`. Without it, run `.venv/bin/python app.py send-reminders` from cron or launchd.

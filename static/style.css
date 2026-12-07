@@ -234,3 +234,9 @@ input[aria-invalid="true"] { border-color: #B3261E; box-shadow: inset 0 0 0 1px 
 .sheet:not(.empty):not(.form) > h2 { margin: 0; padding: 24px clamp(20px, 4vw, 32px) 0; }
 .sheet:not(.empty):not(.form) > p { margin: 0; padding: 12px clamp(20px, 4vw, 32px) 24px; }
 .sheet:not(.empty):not(.form) > h2 + .facts { padding-top: 4px; }
+
+/* Sign-in: provider buttons, then the emailed-code form */
+.providers { display: grid; gap: 10px; }
+.providers .provider { justify-content: space-between; }
+.or { display: flex; align-items: center; gap: 12px; margin: 24px 0 8px; color: var(--ink-2); font-size: 0.875rem; }
+.or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }

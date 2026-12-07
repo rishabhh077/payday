@@ -457,7 +457,7 @@ def test_custom_text_name_and_default_reset():
     inv = _post_invoice(c, "2099-06-10")
     msg = _sent_text(c, inv)
     body = msg.get_content()
-    assert "Dear Rem: INR 48,000.50 is due 10 Jun 2099." in body and body.rstrip().endswith("Thanks,\nPrithvi")
+    assert "Dear Rem: INR 48,000.50 is due 10 Jun 2099." in body and "Thanks,\nPrithvi" in body
     assert "friendly reminder" not in body  # custom text replaced the default
     # Clearing the box goes back to the default, and the stored row is removed.
     post(c, "/settings", **SETTINGS)
@@ -652,7 +652,7 @@ def test_live_mode_sends_to_the_client_with_reply_to_and_no_test_marks():
         assert msg["To"] == "kavya@example.com"  # the invoice's client, not the owner
         assert msg["Reply-To"] == "live2@example.com"
         assert "[PayDay" not in msg["Subject"] and "PayDay test" not in body and "would be sent" not in body
-        assert "Hi Rem," in body and body.rstrip().endswith("Thanks,\nPrithvi")
+        assert "Hi Rem," in body and "Thanks,\nPrithvi" in body
         assert "Reminders go to your clients" in c.get("/settings").get_data(as_text=True)
         box = _Outbox()
         saved = _with_outbox(box)
@@ -1026,6 +1026,34 @@ def test_successful_password_change_clears_failed_guesses():
     # one mistyped sign-in afterwards no longer locks the account
     post(anon(), "/login", email="pwfix@example.com", password="typo")
     assert post(anon(), "/login", email="pwfix@example.com", password="brandnew123").status_code == 302
+
+
+# --- before deploying: health check, security headers, opt-out line ---
+
+def test_health_answers_without_sign_in():
+    r = anon().get("/health")
+    assert r.status_code == 200 and r.get_json() == {"ok": True}
+
+
+def test_pages_cannot_be_framed_and_hsts_only_over_https():
+    for r in (anon().get("/login"), client("hdr@example.com").get("/dashboard")):
+        assert r.headers["X-Frame-Options"] == "DENY" and "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+        assert r.headers["X-Content-Type-Options"] == "nosniff" and "Strict-Transport-Security" not in r.headers
+    os.environ["PAYDAY_HTTPS"] = "1"
+    try:
+        assert anon().get("/login").headers["Strict-Transport-Security"].startswith("max-age=")
+    finally:
+        os.environ.pop("PAYDAY_HTTPS", None)
+
+
+def test_every_reminder_tells_the_client_how_to_opt_out():
+    c = client("optout@example.com")
+    assert payday.OPT_OUT in _sent_text(c, _post_invoice(c, "2099-06-10")).get_content()
+    os.environ["PAYDAY_SEND_TO_CLIENTS"] = "1"
+    try:
+        assert payday.OPT_OUT in _sent_text(c, _post_invoice(c, "2099-06-11")).get_content()
+    finally:
+        os.environ.pop("PAYDAY_SEND_TO_CLIENTS", None)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ Notes on reminders:
 Notes on sending:
 
 - **Test mode is the default.** Every message goes to the account owner's own address, never the client's. It is marked "[PayDay test]" and names the client it would have gone to.
+- Every reminder ends with a line telling the client they can reply to stop getting reminders. Stopping is done by hand: mark the invoice paid or archive it.
 - **Sending to clients is opt-in.** Set `PAYDAY_SEND_TO_CLIENTS=1` (only that exact value) and reminders go to each invoice's client email, with the freelancer's address as the reply-to and no test marks. The Settings page shows which mode is on. Before turning it on: check the wording on the Settings page, send yourself a few tests first, and for more than a handful of clients use a domain you own with SPF and DKIM set up at your email provider, so messages do not land in spam. Gmail sends from your Gmail address and has daily sending limits.
 - Set these environment variables: `SMTP_HOST`, `SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` (defaults to `SMTP_USER`), `SMTP_SECURITY` (`starttls` by default, or `ssl`, or `none`). For Gmail use `smtp.gmail.com` and an app password.
 - Due reminders are sent by a background job inside the app when `PAYDAY_SCHEDULER=1` is set (the Docker image sets it). It runs every 10 minutes, or every `PAYDAY_SEND_EVERY_MINUTES`. Without it, run `.venv/bin/python app.py send-reminders` from cron or launchd.
@@ -78,6 +79,8 @@ docker run -d --name payday -p 8000:8000 -v payday-data:/data \
 
 - The key that signs sign-in cookies is created on first start, next to the database (`/data/payday.db.key` in Docker), and kept across restarts. You can set `SECRET_KEY` instead; keep it the same between runs, or everyone is signed out on each restart. `PAYDAY_HTTPS=1` marks the session cookie secure; only set it when the site is served over https (put a reverse proxy such as Caddy or nginx in front for that).
 - The database lives in the `payday-data` volume.
+- `/health` answers `{"ok": true}` without sign-in when the app and its database are working. Point a free uptime checker at it so you hear when the site is down.
+- Every page tells browsers not to let other sites frame it, and with `PAYDAY_HTTPS=1` to use https only.
 - Reminders are sent by the app itself every 10 minutes, so no cron is needed. Run one copy of the container.
 
 Without Docker: `pip install -r requirements.txt`, then `PAYDAY_SCHEDULER=1 gunicorn --bind 0.0.0.0:8000 --workers 2 app:app`.

@@ -28,5 +28,11 @@ jobs:
           done
           echo "no answer after 30s"; exit 1
       - run: docker exec payday python app.py backup /data/backup.db
+      - name: Check the deploy kit parses
+        run: |
+          cp deploy/.env.example deploy/.env
+          docker compose -f deploy/compose.yaml config -q
+          docker run --rm -e PAYDAY_DOMAIN=example.com -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile
+          sh -n deploy/backup.sh && sh -n deploy/duckdns.sh
       - if: failure()
         run: docker logs payday

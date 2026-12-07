@@ -1289,6 +1289,22 @@ def test_every_page_links_the_app_manifest_and_icons():
     assert "Install PayDay as an app" in client("pwa@example.com").get("/settings").get_data(as_text=True)
 
 
+# --- Phase 10: Oracle deploy kit ---
+
+def test_server_settings_template_covers_every_setting_the_app_reads():
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = open(os.path.join(here, "app.py")).read()
+    used = set(re.findall(r'os\.environ(?:\.get)?[(\[]"([A-Z_]+)"', code))
+    used |= {f"{p.upper()}_CLIENT_{part}" for p in payday.PROVIDERS for part in ("ID", "SECRET")}
+    template = open(os.path.join(here, "deploy", ".env.example")).read()
+    listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
+    not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
+                       "SMTP_SECURITY"}  # set by the image or compose, dev-only, or rarely changed
+    assert used - not_for_servers - listed == set(), used - not_for_servers - listed
+    gitignore = open(os.path.join(here, ".gitignore")).read()
+    assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

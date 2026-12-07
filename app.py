@@ -834,7 +834,7 @@ def send_due_reminders(db=None, at=None, only_id=None):
     try:
         due = db.execute(
             "SELECT r.id, r.type, r.attempts, r.invoice_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
-            "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (? IS NULL OR r.id = ?) "
+            "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (CAST(? AS BIGINT) IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
         for r in due:
             # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until

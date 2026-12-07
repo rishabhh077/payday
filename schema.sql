@@ -61,6 +61,7 @@ CREATE INDEX IF NOT EXISTS reminder_attempts_by_reminder ON reminder_attempts (r
 -- Sign-in codes sent by email. One row per request, for every typed email (code_hash is NULL when no code was
 -- sent), so the hourly limit looks the same whether or not an account exists. Old rows are deleted as new ones arrive.
 CREATE TABLE IF NOT EXISTS login_codes (
+  id INTEGER PRIMARY KEY,
   email TEXT NOT NULL,
   code_hash TEXT,
   created_at TEXT NOT NULL,

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -13,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing
@@ -23,12 +25,20 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, available_timezones
 
+import psycopg
+
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.utils import secure_filename
 from markupsafe import Markup
 
 app = Flask(__name__)
 app.config["DB"] = os.environ.get("PAYDAY_DB", os.path.join(app.root_path, "payday.db"))
+# With DATABASE_URL (a Postgres address, e.g. from Neon) PayDay keeps its data there; otherwise in the SQLite file above.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+DB_ERRORS = (sqlite3.Error, psycopg.Error)
+CLI_COMMANDS = {"send-reminders", "backup"}
+IS_CLI = __name__ == "__main__" and (sys.argv[1:2] or [""])[0] in CLI_COMMANDS
 
 
 def _secret_key():
@@ -48,7 +58,15 @@ def _secret_key():
         return f.read()
 
 
-app.secret_key = os.environ.get("SECRET_KEY") or _secret_key()
+if os.environ.get("SECRET_KEY"):
+    app.secret_key = os.environ["SECRET_KEY"]
+elif POSTGRES and IS_CLI:
+    app.secret_key = secrets.token_hex(32)  # a one-off command signs no cookies
+elif POSTGRES:
+    # Hosts like Render's free plan wipe their disk on every restart, so a key file would sign everyone out each time.
+    raise RuntimeError("With DATABASE_URL set, also set SECRET_KEY to a long random value that never changes.")
+else:
+    app.secret_key = _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
 MAX_FILE = 10 * 1024 * 1024  # an invoice PDF or photo; email adds about 37%, still well under providers' limits
@@ -61,7 +79,65 @@ if not log.handlers:
 
 # --- database ---------------------------------------------------------------
 
+class Row:
+    """A result row that works like sqlite3.Row for both databases: row[0], row["name"], row.name and dict(row)."""
+    __slots__ = ("_index", "_values")
+
+    def __init__(self, index, values):
+        self._index, self._values = index, values
+
+    def __getitem__(self, key):
+        return self._values[key if isinstance(key, int) else self._index[key]]
+
+    def __getattr__(self, name):  # for templates: {{ row.name }}
+        try:
+            return self._values[self._index[name]]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def keys(self):
+        return list(self._index)
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+
+def _pg_rows(cursor):
+    index = {c.name: i for i, c in enumerate(cursor.description or ())}
+    return lambda values: Row(index, values)
+
+
+def pg_sql(sql):
+    """PayDay's queries use SQLite's ? placeholders; Postgres wants %s, and a literal % must be doubled."""
+    return sql.replace("%", "%%").replace("?", "%s")
+
+
+class PostgresDB:
+    """Just enough of sqlite3's connection API for PayDay's code to run unchanged on Postgres."""
+
+    def __init__(self):
+        # No prepared statements: they can fail through a pooled connection address such as Neon's.
+        self.conn = psycopg.connect(DATABASE_URL, row_factory=_pg_rows, prepare_threshold=None, connect_timeout=15)
+
+    def execute(self, sql, params=None):
+        return self.conn.execute(sql) if params is None else self.conn.execute(pg_sql(sql), params)
+
+    def commit(self):
+        self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        self.conn.close()
+
+
 def connect():
+    if POSTGRES:
+        return PostgresDB()
     db = sqlite3.connect(app.config["DB"])
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
@@ -83,9 +159,21 @@ def close_db(_exc):
 
 def init_db():
     db = connect()
-    with open(os.path.join(app.root_path, "schema.sql")) as f:
-        db.executescript(f.read())
-    db.close()
+    try:
+        if POSTGRES:
+            # The web server and the reminder job can start at the same moment; only one creates the tables.
+            db.execute("SELECT pg_advisory_xact_lock(7340251)")
+            with open(os.path.join(app.root_path, "schema_pg.sql")) as f:
+                db.execute(f.read())
+            db.commit()
+        else:
+            cols = [r[1] for r in db.execute("PRAGMA table_info(login_codes)")]
+            if cols and "id" not in cols:
+                db.execute("DROP TABLE login_codes")  # short-lived codes; recreated below with an id column
+            with open(os.path.join(app.root_path, "schema.sql")) as f:
+                db.executescript(f.read())
+    finally:
+        db.close()
 
 
 def now():
@@ -159,7 +247,7 @@ def health():
     """For an uptime checker: 200 when the app answers and the database is readable."""
     try:
         get_db().execute("SELECT 1 FROM users LIMIT 1").fetchall()
-    except sqlite3.Error:
+    except DB_ERRORS:
         return {"ok": False}, 503
     return {"ok": True}
 
@@ -236,8 +324,10 @@ def find_or_create_user(db, email, name=""):
     invited = signup_emails()
     if invited is not None and email not in invited:
         return None
-    user_id = db.execute("INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?)",
-                         (email, secrets.token_hex(32), name[:100], now())).lastrowid
+    if POSTGRES:
+        db.execute("LOCK TABLE users IN EXCLUSIVE MODE")  # SQLite's single writer gives this for free
+    user_id = db.execute("INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?) RETURNING id",
+                         (email, secrets.token_hex(32), name[:100], now())).fetchone()[0]
     # No invite list: only the first account. Counted after the insert, inside the write lock, so two people
     # signing up at once cannot both become "first".
     if invited is None and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
@@ -428,11 +518,11 @@ def login_code():
     if request.method == "POST":
         typed = re.sub(r"\D", "", request.form.get("code", ""))
         db = get_db()
-        row = db.execute("SELECT rowid, * FROM login_codes WHERE email=? ORDER BY rowid DESC LIMIT 1", (email,)).fetchone()
+        row = db.execute("SELECT * FROM login_codes WHERE email=? ORDER BY id DESC LIMIT 1", (email,)).fetchone()
         live = (row and row["code_hash"] and not row["used"] and row["attempts"] < CODE_TRIES
                 and row["expires_at"] > now())
         if live and hmac.compare_digest(row["code_hash"], code_hash(email, typed)):
-            db.execute("UPDATE login_codes SET used=1 WHERE rowid=?", (row["rowid"],))
+            db.execute("UPDATE login_codes SET used=1 WHERE id=?", (row["id"],))
             db.commit()
             user_id = find_or_create_user(db, email)
             if user_id is None:
@@ -441,7 +531,7 @@ def login_code():
                 return sign_in(user_id)
         else:
             if live:
-                db.execute("UPDATE login_codes SET attempts=attempts+1 WHERE rowid=?", (row["rowid"],))
+                db.execute("UPDATE login_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))
                 db.commit()
             left = CODE_TRIES - row["attempts"] - 1 if live else 0
             error = (f"That code is not right. {left} tries left." if left > 0
@@ -664,7 +754,42 @@ def build_message(user, inv, kind, body=None, attachment=None):
     return msg
 
 
+def brevo_send(msg, sender):
+    """Send through Brevo's web API instead of SMTP: plain https, which works on hosts that block email ports.
+    Brevo sets its own Message-ID; it accepts no standard headers."""
+    name, address = parseaddr(sender)
+    text = msg.get_body(("plain",)).get_content()
+    payload = {"sender": {"email": address, **({"name": name} if name else {})}, "to": [{"email": msg["To"]}],
+               "subject": msg["Subject"], "textContent": text,
+               "htmlContent": f'<div style="white-space:pre-wrap">{html.escape(text)}</div>'}
+    if msg["Reply-To"]:
+        payload["replyTo"] = {"email": msg["Reply-To"]}
+    files = [{"content": base64.b64encode(part.get_content()).decode(), "name": part.get_filename()}
+             for part in msg.iter_attachments()]
+    if files:
+        payload["attachment"] = files
+    req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=json.dumps(payload).encode(),
+                                 headers={"api-key": os.environ["BREVO_API_KEY"], "Content-Type": "application/json",
+                                          "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20):
+            pass
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.load(e).get("message", "")
+        except ValueError:
+            detail = ""
+        raise SendError(f"Brevo refused the email ({e.code}): {detail}".rstrip(": ")) from e
+    except OSError as e:
+        raise SendError(f"{type(e).__name__}: {e}") from e
+
+
 def smtp_send(msg):
+    sender = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER")
+    if os.environ.get("BREVO_API_KEY"):
+        if not sender:
+            raise SendError("Set SMTP_FROM to the sender address you verified in Brevo.")
+        return brevo_send(msg, sender)
     host = os.environ.get("SMTP_HOST")
     if not host:
         raise SendError("SMTP is not configured (set SMTP_HOST).")
@@ -709,7 +834,7 @@ def send_due_reminders(db=None, at=None, only_id=None):
     try:
         due = db.execute(
             "SELECT r.id, r.type, r.attempts, r.invoice_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
-            "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (? IS NULL OR r.id = ?) "
+            "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (CAST(? AS BIGINT) IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
         for r in due:
             # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until
@@ -739,6 +864,7 @@ def send_due_reminders(db=None, at=None, only_id=None):
                 to_addr = msg["To"]
                 smtp_send(msg)
             except Exception as e:  # noqa: BLE001 - any failure must be recorded, never crash the run
+                db.rollback()  # Postgres refuses further statements after a failed one; the claim is already committed
                 log_attempt(db, r["id"], t, to_addr, str(e))
                 tries = r["attempts"] + 1  # the claim above already counted this attempt
                 if tries >= MAX_ATTEMPTS:
@@ -821,8 +947,14 @@ def dashboard():
         "SELECT r.type, r.attempts, r.last_error, i.id AS invoice_id, i.client_name, i.currency, i.amount "
         "FROM reminders r JOIN invoices i ON i.id = r.invoice_id "
         "WHERE i.user_id = ? AND i.status = 'open' AND r.status = 'failed' ORDER BY r.scheduled_for", (g.user["id"],))]
+    # Reminders an hour past their time mean nothing is sending them: the scheduled job is off or failing.
+    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+    late = db.execute(
+        "SELECT COUNT(*) FROM reminders r JOIN invoices i ON i.id = r.invoice_id "
+        "WHERE i.user_id = ? AND i.status = 'open' AND r.status = 'pending' AND r.scheduled_for < ?",
+        (g.user["id"], hour_ago)).fetchone()[0]
     return render_template(
-        "dashboard.html", today=t, count=len(rows), overdue=overdue, failed=failed,
+        "dashboard.html", today=t, count=len(rows), overdue=overdue, failed=failed, late=late,
         unpaid_total=sum_by_currency(rows), overdue_total=sum_by_currency(overdue),
     )
 
@@ -870,14 +1002,15 @@ def invoice_form(invoice_id=None):
             else:
                 invoice_id = db.execute(
                     "INSERT INTO invoices (client_name, client_email, amount, currency, description, "
-                    "due_date, user_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (*vals, g.user["id"], ts, ts)).lastrowid
+                    "due_date, user_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id",
+                    (*vals, g.user["id"], ts, ts)).fetchone()[0]
             if upload:
                 # shortcut: files live inside the database, so backups and deletes just work; move them to disk or
                 # object storage once the database passes a few GB.
-                db.execute("INSERT OR REPLACE INTO invoice_files (invoice_id, filename, mime, size, data, uploaded_at) "
-                           "VALUES (?,?,?,?,?,?)", (invoice_id, upload["filename"], upload["mime"], len(upload["data"]),
-                                                    upload["data"], ts))
+                db.execute("INSERT INTO invoice_files (invoice_id, filename, mime, size, data, uploaded_at) "
+                           "VALUES (?,?,?,?,?,?) ON CONFLICT (invoice_id) DO UPDATE SET filename=excluded.filename, "
+                           "mime=excluded.mime, size=excluded.size, data=excluded.data, uploaded_at=excluded.uploaded_at",
+                           (invoice_id, upload["filename"], upload["mime"], len(upload["data"]), upload["data"], ts))
             sync_reminders(db, invoice_id, v["due_date"], user_tz())
             db.commit()
             flash("Invoice saved.")
@@ -1002,16 +1135,19 @@ def remind(invoice_id):
         abort(400)
     db, t = get_db(), now()
     hour_ago = (datetime.now(timezone.utc) - MANUAL_GAP).isoformat(timespec="seconds")
-    cur = db.execute(
+    if POSTGRES:
+        # Two quick clicks must not both pass the check below; SQLite's single writer gives this for free.
+        db.execute("SELECT 1 FROM invoices WHERE id=? FOR UPDATE", (invoice_id,))
+    added = db.execute(
         "INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) SELECT ?, 'manual', ?, ? "
         "WHERE NOT EXISTS (SELECT 1 FROM reminders WHERE invoice_id=? AND "
-        "((type='manual' AND created_at > ?) OR (status='sent' AND sent_at > ?)))",
-        (invoice_id, t, t, invoice_id, hour_ago, hour_ago))
-    if not cur.rowcount:
+        "((type='manual' AND created_at > ?) OR (status='sent' AND sent_at > ?))) RETURNING id",
+        (invoice_id, t, t, invoice_id, hour_ago, hour_ago)).fetchone()
+    db.commit()
+    if not added:
         flash("A reminder for this invoice was sent or tried in the last hour. Try again later.")
         return redirect(url_for("invoice", invoice_id=invoice_id))
-    rid = cur.lastrowid
-    db.commit()
+    rid = added[0]
     send_due_reminders(db, only_id=rid)
     row = db.execute("SELECT status, last_error FROM reminders WHERE id=?", (rid,)).fetchone()
     if row["status"] == "sent":
@@ -1090,24 +1226,46 @@ def sign_out_everywhere():
     return sign_in(g.user["id"])  # this browser stays signed in
 
 
+BACKUP_TABLES = ("users", "invoices", "reminders", "reminder_attempts", "templates", "invoice_files")  # parents first
+
+
+def export_postgres(out):
+    """Copy every table from Postgres into the empty SQLite file `out`, in one consistent snapshot."""
+    with open(os.path.join(app.root_path, "schema.sql")) as f:
+        out.executescript(f.read())
+    with closing(connect()) as src:
+        src.conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ  # every table as of the same moment
+        src.conn.read_only = True
+        for table in BACKUP_TABLES:
+            rows = src.execute(f"SELECT * FROM {table}").fetchall()
+            if rows:
+                cols = rows[0].keys()
+                out.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                [tuple(r) for r in rows])
+    out.commit()
+
+
 def backup(dest):
-    """Copy the live database to `dest`: a consistent snapshot even while the app is writing."""
+    """Copy the live database to `dest`, a SQLite file: a consistent snapshot even while the app is writing.
+    From Postgres too, so a backup is always one file you can keep, open, or run PayDay on locally."""
     dest = os.path.abspath(dest)
     if os.path.realpath(dest) in (os.path.realpath(app.config["DB"]), os.path.realpath(app.config["DB"] + ".key")):
         raise ValueError("That is the live database (or its key file). Choose another file.")
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".payday-backup-")  # same folder: os.replace stays atomic
     os.close(fd)
     try:
-        with closing(connect()) as src, closing(sqlite3.connect(tmp)) as out:
-            src.backup(out)
+        with closing(sqlite3.connect(tmp)) as out:
+            if POSTGRES:
+                export_postgres(out)
+            else:
+                with closing(connect()) as src:
+                    src.backup(out)
         os.replace(tmp, dest)  # a crash leaves the old backup alone
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
-
-CLI_COMMANDS = {"send-reminders", "backup"}
 
 init_db()
 # A command-line run is one job; it must not also start the background sender (the Docker image sets PAYDAY_SCHEDULER=1).
@@ -1119,7 +1277,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["backup"] and len(sys.argv) == 3:
         try:
             backup(sys.argv[2])
-        except (OSError, ValueError, sqlite3.Error) as e:
+        except (OSError, ValueError) + DB_ERRORS as e:
             sys.exit(f"Backup failed: {e}")
         print(f"Backed up to {sys.argv[2]}.")
         sys.exit(0)

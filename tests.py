@@ -1,12 +1,24 @@
-"""Checks for phases 1 to 6 and the polish batches. Run: python tests.py"""
+"""PayDay's checks. Run: python tests.py (SQLite). With TEST_DATABASE_URL set, the same checks run against that Postgres."""
 import os
 import re
 import tempfile
 from datetime import date, timedelta
 
 os.environ.pop("PAYDAY_SEND_TO_CLIENTS", None)  # tests start in test mode
+# Never the real database, even if DATABASE_URL is exported in this terminal: the tests add accounts and cancel
+# reminders. Postgres runs only from TEST_DATABASE_URL, which CI points at a throwaway database.
+os.environ.pop("DATABASE_URL", None)
+if os.environ.get("TEST_DATABASE_URL"):
+    os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
+    os.environ.setdefault("SECRET_KEY", "tests-only-not-a-secret")
 os.environ["PAYDAY_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import app as payday  # noqa: E402
+
+def sqlite_only(fn):
+    """For checks about the SQLite file itself; reported as skipped, never as passed, on a Postgres run."""
+    fn.skip = payday.POSTGRES
+    return fn
+
 
 GOOD = dict(client_name="Kavya Rao", client_email="kavya@example.com", amount="48000.50",
             currency="INR", description="Brand identity", due_date="2026-11-20")
@@ -792,6 +804,7 @@ def test_crash_mid_send_is_never_resent_and_shows_as_unknown():
     assert _reminders(inv)["before_due"]["last_error"] == payday.IN_FLIGHT
 
 
+@sqlite_only
 def test_secret_key_lives_next_to_the_database():
     path = payday.app.config["DB"] + ".key"
     assert os.path.exists(path) and len(open(path).read()) == 64
@@ -987,6 +1000,7 @@ def test_five_code_requests_an_hour_per_email_known_or_not():
         assert r.status_code == 400 and "Too many codes" in r.get_data(as_text=True) and sent == []
 
 
+@sqlite_only
 def test_first_account_then_invite_list_with_codes():
     saved = fresh_db("codes.db")
     try:
@@ -1299,14 +1313,140 @@ def test_server_settings_template_covers_every_setting_the_app_reads():
     template = open(os.path.join(here, "deploy", ".env.example")).read()
     listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
     not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
-                       "SMTP_SECURITY"}  # set by the image or compose, dev-only, or rarely changed
+                       "SMTP_SECURITY", "DATABASE_URL"}  # set by the image or compose, dev-only, rarely changed, or free-cloud only
     assert used - not_for_servers - listed == set(), used - not_for_servers - listed
     gitignore = open(os.path.join(here, ".gitignore")).read()
     assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed
 
 
+# --- Phase 11: free cloud (Postgres on Neon, Render, GitHub Actions, Brevo) ---
+
+def test_row_works_like_sqlite_row():
+    r = payday.Row({"id": 0, "count": 1, "name": 2}, (7, 3, "Kavya"))
+    assert r[0] == 7 and r["count"] == 3 and r.name == "Kavya" and r.count == 3  # "count" is not shadowed
+    assert dict(r) == {"id": 7, "count": 3, "name": "Kavya"} and list(r) == [7, 3, "Kavya"] and len(r) == 3
+    a, b, c = r
+    assert (a, b, c) == (7, 3, "Kavya")
+    try:
+        r.missing
+        assert False
+    except AttributeError:
+        pass
+
+
+def test_queries_are_translated_for_postgres():
+    assert payday.pg_sql("SELECT * FROM t WHERE a=? AND b LIKE '50%' AND c IN (?, ?)") == \
+        "SELECT * FROM t WHERE a=%s AND b LIKE '50%%' AND c IN (%s, %s)"
+
+
+def test_both_schemas_have_the_same_tables_and_columns():
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def shape(name):
+        sql = re.sub(r"--[^\n]*", "", open(os.path.join(here, name)).read())
+        tables = {}
+        for table, body in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\n\);", sql, re.S):
+            tables[table] = [line.split()[0] for line in body.strip().splitlines()
+                             if line.strip() and not line.strip().startswith(("UNIQUE", "PRIMARY", "CHECK"))]
+        return tables, sorted(re.findall(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)", sql))
+
+    assert shape("schema.sql") == shape("schema_pg.sql")
+
+
+def test_brevo_api_gets_text_reply_to_and_the_invoice_file():
+    import json
+    import urllib.request
+    sent = []
+
+    class Ok:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    saved = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=None: (sent.append(req), Ok())[1]
+    os.environ.update(BREVO_API_KEY="xkeysib-test", SMTP_FROM="PayDay Bot <bot@payday.example>", PAYDAY_SEND_TO_CLIENTS="1")
+    try:
+        user = {"email": "me@example.com", "name": "Me"}
+        inv = {"client_name": "Kavya", "client_email": "kavya@example.com", "amount": 4800000, "currency": "INR",
+               "description": "", "due_date": "2099-01-01"}
+        payday.smtp_send(payday.build_message(user, inv, "after_due", None,
+                                              {"filename": "inv.pdf", "mime": "application/pdf", "data": b"%PDF-1.4 x"}))
+    finally:
+        urllib.request.urlopen = saved
+        for k in ("BREVO_API_KEY", "SMTP_FROM", "PAYDAY_SEND_TO_CLIENTS"):
+            os.environ.pop(k, None)
+    req = sent[0]
+    assert req.full_url == "https://api.brevo.com/v3/smtp/email" and req.get_header("Api-key") == "xkeysib-test"
+    body = json.loads(req.data)
+    assert body["sender"] == {"email": "bot@payday.example", "name": "PayDay Bot"}
+    assert body["to"] == [{"email": "kavya@example.com"}] and body["replyTo"] == {"email": "me@example.com"}
+    assert "INR 48,000.00" in body["subject"] and "Hi Kavya" in body["textContent"] and "Hi Kavya" in body["htmlContent"]
+    import base64
+    assert body["attachment"] == [{"content": base64.b64encode(b"%PDF-1.4 x").decode(), "name": "inv.pdf"}]
+
+
+def test_brevo_refusal_becomes_a_send_error():
+    import io
+    import urllib.error
+    import urllib.request
+    saved = urllib.request.urlopen
+
+    def refuse(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"code":"unauthorized","message":"Key not found"}'))
+
+    urllib.request.urlopen = refuse
+    os.environ.update(BREVO_API_KEY="bad", SMTP_FROM="bot@payday.example")
+    try:
+        msg = payday.EmailMessage()
+        msg["To"], msg["Subject"] = "me@example.com", "x"
+        msg.set_content("hello")
+        payday.smtp_send(msg)
+        assert False, "should raise"
+    except payday.SendError as e:
+        assert "401" in str(e) and "Key not found" in str(e)
+    finally:
+        urllib.request.urlopen = saved
+        for k in ("BREVO_API_KEY", "SMTP_FROM"):
+            os.environ.pop(k, None)
+
+
+def test_dashboard_warns_when_reminders_are_late():
+    c = client("late@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    assert "more than an hour late" not in c.get("/dashboard").get_data(as_text=True)
+    db = payday.connect()
+    db.execute("UPDATE reminders SET scheduled_for='2000-01-01T00:00:00+00:00' WHERE invoice_id=? AND type='before_due'", (inv,))
+    db.commit()
+    db.close()
+    assert "1 reminder is more than an hour late" in c.get("/dashboard").get_data(as_text=True)
+    db = payday.connect()
+    db.execute("UPDATE reminders SET status='cancelled' WHERE invoice_id=?", (inv,))
+    db.commit()
+    db.close()
+
+
+def test_postgres_web_server_refuses_to_start_without_a_secret_key():
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k not in ("SECRET_KEY", "TEST_DATABASE_URL")}
+    env["DATABASE_URL"] = "postgresql://nobody@nowhere.invalid/payday"
+    r = subprocess.run([sys.executable, "-c", "import app"], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.returncode != 0 and "set SECRET_KEY" in r.stderr
+
+
+def test_tests_never_use_an_exported_database_url():
+    assert payday.DATABASE_URL in ("", os.environ.get("TEST_DATABASE_URL", ""))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
+            if getattr(fn, "skip", False):
+                print("skip", name, "(checks the SQLite file; this run uses Postgres)")
+                continue
             fn()
             print("ok", name)

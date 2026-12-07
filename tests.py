@@ -1,5 +1,6 @@
 """Checks for phases 1 to 6 and the polish batches. Run: python tests.py"""
 import os
+import re
 import tempfile
 from datetime import date, timedelta
 
@@ -17,15 +18,15 @@ def client(email="owner@example.com"):
     with c.session_transaction() as s:
         s["csrf"] = "t"
     if not rows("SELECT 1 FROM users WHERE email=?", email):
-        # Created directly: sign-up is invite-only, and its own tests cover it.
+        # Created directly: signing in has its own tests.
         db = payday.connect()
         db.execute("INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
-                   (email, payday.generate_password_hash("correct horse"), payday.now()))
+                   (email, payday.secrets.token_hex(32), payday.now()))
         db.commit()
         db.close()
-    post(c, "/login", email=email, password="correct horse")
+    uid, token = rows("SELECT id, password_hash FROM users WHERE email=?", email)[0]
     with c.session_transaction() as s:
-        s["csrf"] = "t"  # sign-in issues a fresh token; pin it for the helper
+        s["uid"], s["pw"], s["csrf"] = uid, payday.session_fingerprint(token), "t"
     return c
 
 
@@ -99,26 +100,6 @@ def anon():
     return c
 
 
-def test_signup_and_login():
-    os.environ["PAYDAY_SIGNUP_EMAILS"] = "a@example.com"
-    try:
-        c = anon()
-        assert post(c, "/signup", email="bad", password="longenough").status_code == 400
-        assert post(c, "/signup", email="a@example.com", password="short").status_code == 400
-        assert post(c, "/signup", email="A@Example.com ", password="longenough").status_code == 302
-        assert c.get("/invoices").status_code == 200  # signed in right after sign-up
-        stored = rows("SELECT password_hash FROM users WHERE email='a@example.com'")[0][0]
-        assert "longenough" not in stored and stored.count("$") >= 2  # hashed, never plain
-        assert post(anon(), "/signup", email="a@example.com", password="longenough").status_code == 400  # duplicate
-        other = anon()
-        assert post(other, "/login", email="a@example.com", password="wrong").status_code == 400
-        assert post(other, "/login", email="nobody@example.com", password="whatever").status_code == 400
-        assert c.get("/login").status_code == 302  # already signed in
-        assert post(other, "/login", email="a@example.com", password="longenough").status_code == 302
-    finally:
-        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
-
-
 def test_login_required():
     c = anon()
     for url in ("/", "/dashboard", "/settings", "/invoices", "/invoices/new", "/invoices/1", "/invoices/1/edit"):
@@ -126,19 +107,7 @@ def test_login_required():
         assert r.status_code == 302 and "/login" in r.headers["Location"], url
     for url in ("/invoices/new", "/settings", "/invoices/1/paid", "/invoices/1/archive", "/invoices/1/delete", "/invoices/1/remind", "/invoices/1/reopen"):
         assert "/login" in post(c, url, **GOOD).headers["Location"], url
-    assert c.get("/login").status_code == 200 and c.get("/signup").status_code == 200
-
-
-def test_login_redirect_is_local_only():
-    c = anon()
-    r = post(c, "/login", email="a@example.com", password="longenough", next="https://evil.example/")
-    assert r.headers["Location"].endswith("/invoices")
-    c = anon()
-    r = post(c, "/login", email="a@example.com", password="longenough", next="//evil.example/")
-    assert r.headers["Location"].endswith("/invoices")
-    c = anon()
-    r = post(c, "/login", email="a@example.com", password="longenough", next="/invoices/new")
-    assert r.headers["Location"].endswith("/invoices/new")
+    assert c.get("/login").status_code == 200 and c.get("/signup").headers["Location"].endswith("/login")
 
 
 def test_logout():
@@ -793,62 +762,6 @@ def test_message_id_uses_the_sending_domain():
 
 # --- Polish 6: audit fixes ---
 
-def test_signup_is_first_account_only_unless_invited():
-    import sqlite3
-    saved_db = payday.app.config["DB"]
-    payday.app.config["DB"] = os.path.join(tempfile.mkdtemp(), "fresh.db")
-    payday.init_db()
-    try:
-        assert post(anon(), "/signup", email="owner@ex.com", password="longenough").status_code == 302  # the first account
-        r = post(anon(), "/signup", email="stranger@ex.com", password="longenough")
-        assert r.status_code == 400 and "by invitation" in r.get_data(as_text=True)
-        os.environ["PAYDAY_SIGNUP_EMAILS"] = " Friend@Ex.com , other@ex.com"
-        assert post(anon(), "/signup", email="friend@ex.com", password="longenough").status_code == 302  # invited
-        assert post(anon(), "/signup", email="stranger@ex.com", password="longenough").status_code == 400
-        db = sqlite3.connect(payday.app.config["DB"])
-        assert sorted(r[0] for r in db.execute("SELECT email FROM users")) == ["friend@ex.com", "owner@ex.com"]
-        db.close()
-    finally:
-        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
-        payday.app.config["DB"] = saved_db
-
-
-def test_invite_list_also_guards_the_first_account():
-    saved_db = payday.app.config["DB"]
-    payday.app.config["DB"] = os.path.join(tempfile.mkdtemp(), "fresh2.db")
-    payday.init_db()
-    os.environ["PAYDAY_SIGNUP_EMAILS"] = "owner@ex.com"
-    try:
-        assert post(anon(), "/signup", email="early-stranger@ex.com", password="longenough").status_code == 400
-        assert post(anon(), "/signup", email="owner@ex.com", password="longenough").status_code == 302
-    finally:
-        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
-        payday.app.config["DB"] = saved_db
-
-
-def test_five_wrong_passwords_lock_that_email_for_15_minutes():
-    client("lock@example.com")  # creates the account
-    c = anon()
-    for _ in range(5):
-        assert "do not match" in post(c, "/login", email="lock@example.com", password="nope").get_data(as_text=True)
-    r = post(c, "/login", email="lock@example.com", password="correct horse")  # right password, still locked
-    assert r.status_code == 400 and "Too many wrong passwords" in r.get_data(as_text=True)
-    assert post(anon(), "/login", email="other-user@example.com", password="x").status_code == 400  # others unaffected
-    assert "Too many" not in post(anon(), "/login", email="nobody-here@example.com", password="x").get_data(as_text=True)
-    db = payday.connect()  # 16 minutes later
-    db.execute("UPDATE login_failures SET at='2000-01-01T00:00:00+00:00' WHERE email='lock@example.com'")
-    db.commit()
-    db.close()
-    assert post(anon(), "/login", email="lock@example.com", password="correct horse").status_code == 302
-    assert rows("SELECT * FROM login_failures WHERE email='lock@example.com'") == []  # cleared on success
-
-
-def test_unknown_emails_lock_the_same_way():
-    for _ in range(5):
-        post(anon(), "/login", email="ghost@example.com", password="x")
-    assert "Too many wrong passwords" in post(anon(), "/login", email="ghost@example.com", password="x").get_data(as_text=True)
-
-
 def test_crash_mid_send_is_never_resent_and_shows_as_unknown():
     c = client("crash@example.com")
     inv = _post_invoice(c, "2099-06-10")
@@ -885,69 +798,14 @@ def test_secret_key_lives_next_to_the_database():
     assert oct(os.stat(path).st_mode & 0o777) == "0o600"
 
 
-def test_change_password():
-    c = client("pw@example.com")
-    other = client("pw@example.com")  # a second browser signed in as the same account
-    form = dict(current_password="correct horse", new_password="battery staple", new_password_again="battery staple")
-    for bad in ({"current_password": "wrong"}, {"new_password_again": "different"}, {"new_password": "short", "new_password_again": "short"}):
-        r = post(c, "/settings/password", **{**form, **bad})
-        assert r.status_code == 400 and 'class="error"' in r.get_data(as_text=True)
-    assert post(c, "/settings/password", **form).status_code == 302
-    assert "Password changed." in c.get("/settings").get_data(as_text=True)
-    assert c.get("/settings").status_code == 200  # this browser stays signed in
-    assert other.get("/settings").status_code == 302  # the old session is signed out
-    fresh = payday.app.test_client()
-    assert post(fresh, "/login", email="pw@example.com", password="correct horse").status_code == 400
-    with fresh.session_transaction() as s:
-        s["csrf"] = "t"
-    assert post(fresh, "/login", email="pw@example.com", password="battery staple").status_code == 302
-
-
-def test_wrong_current_password_counts_toward_the_lockout():
-    c = client("guess@example.com")
-    form = dict(current_password="wrong", new_password="battery staple", new_password_again="battery staple")
-    for _ in range(payday.LOGIN_LIMIT):
-        assert "not your current password" in post(c, "/settings/password", **form).get_data(as_text=True)
-    page = post(c, "/settings/password", **{**form, "current_password": "correct horse"}).get_data(as_text=True)
-    assert "Wait 15 minutes" in page  # even the right password is refused while locked
-    assert check(payday, "guess@example.com", "correct horse")
-
-
-def check(mod, email, password):
-    return mod.check_password_hash(rows("SELECT password_hash FROM users WHERE email=?", email)[0][0], password)
-
-
-def test_reset_password_command():
-    c = client("lost@example.com")
-    guesser = payday.app.test_client()
-    with guesser.session_transaction() as s:
-        s["csrf"] = "t"
-    for _ in range(payday.LOGIN_LIMIT):
-        post(guesser, "/login", email="lost@example.com", password="nope")
-    assert rows("SELECT COUNT(*) FROM login_failures WHERE email='lost@example.com'")[0][0] > 0
-    try:
-        payday.reset_password("lost@example.com", "short")
-        assert False, "too short"
-    except ValueError:
-        pass
-    assert payday.reset_password(" Lost@Example.com ", "a brand new one")
-    assert rows("SELECT COUNT(*) FROM login_failures WHERE email='lost@example.com'")[0][0] == 0
-    assert c.get("/settings").status_code == 302  # the old session is signed out
-    fresh = payday.app.test_client()
-    with fresh.session_transaction() as s:
-        s["csrf"] = "t"
-    assert post(fresh, "/login", email="lost@example.com", password="a brand new one").status_code == 302
-    assert payday.reset_password("nobody@example.com", "a brand new one") is False
-
-
 def test_cli_commands_do_not_start_the_scheduler():
     import subprocess
     import sys
     env = {**os.environ, "PAYDAY_SCHEDULER": "1", "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "cli.db")}
     run = lambda *args: subprocess.run([sys.executable, "app.py", *args], env=env, capture_output=True, text=True,
                                        stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=60)
-    r = run("reset-password", "nobody@example.com")
-    assert r.returncode == 1 and "No account for nobody@example.com" in r.stderr and "scheduler started" not in r.stderr
+    r = run("backup", os.path.join(tempfile.mkdtemp(), "b.db"))
+    assert r.returncode == 0 and "scheduler started" not in r.stderr
     r = subprocess.run([sys.executable, "-c", "import app"], env=env, capture_output=True, text=True, timeout=60,
                        cwd=os.path.dirname(os.path.abspath(__file__)))
     assert "scheduler started" in r.stderr  # the control: a web start still runs it
@@ -1015,19 +873,6 @@ def test_backup_command_does_not_start_the_scheduler():
         assert r.returncode == 2 and "usage: app.py" in r.stderr, args
 
 
-def test_successful_password_change_clears_failed_guesses():
-    c = client("pwfix@example.com")
-    for _ in range(4):
-        post(c, "/settings/password", current_password="WRONG", new_password="brandnew123", new_password_again="brandnew123")
-    assert len(rows("SELECT * FROM login_failures WHERE email='pwfix@example.com'")) == 4
-    r = post(c, "/settings/password", current_password="correct horse", new_password="brandnew123", new_password_again="brandnew123")
-    assert r.status_code == 302
-    assert rows("SELECT * FROM login_failures WHERE email='pwfix@example.com'") == []
-    # one mistyped sign-in afterwards no longer locks the account
-    post(anon(), "/login", email="pwfix@example.com", password="typo")
-    assert post(anon(), "/login", email="pwfix@example.com", password="brandnew123").status_code == 302
-
-
 # --- before deploying: health check, security headers, opt-out line ---
 
 def test_health_answers_without_sign_in():
@@ -1054,6 +899,261 @@ def test_every_reminder_tells_the_client_how_to_opt_out():
         assert payday.OPT_OUT in _sent_text(c, _post_invoice(c, "2099-06-11")).get_content()
     finally:
         os.environ.pop("PAYDAY_SEND_TO_CLIENTS", None)
+
+
+# --- Phase 7: sign in with Google, Microsoft, Yahoo or an emailed code; no passwords ---
+
+def ask_code(c, email):
+    """Ask for a sign-in code; returns (response, [(email, code) actually emailed])."""
+    sent, saved = [], payday.send_code
+    payday.send_code = lambda to, code: sent.append((to, code))
+    try:
+        return post(c, "/login", email=email), sent
+    finally:
+        payday.send_code = saved
+
+
+def fresh_db(name):
+    saved = payday.app.config["DB"]
+    payday.app.config["DB"] = os.path.join(tempfile.mkdtemp(), name)
+    payday.init_db()
+    return saved
+
+
+def test_emailed_code_signs_in_once_and_only_with_the_right_code():
+    client("code1@example.com")  # an existing account
+    c = anon()
+    r, sent = ask_code(c, " Code1@Example.com ")
+    assert r.headers["Location"].endswith("/login/code") and len(sent) == 1
+    to, code = sent[0]
+    assert to == "code1@example.com" and re.fullmatch(r"\d{6}", code)
+    with c.session_transaction() as s:
+        s["csrf"] = "t"
+    wrong = "000000" if code != "000000" else "111111"
+    r = post(c, "/login/code", code=wrong)
+    assert r.status_code == 400 and "4 tries left" in r.get_data(as_text=True)
+    r = post(c, "/login/code", code=code[:3] + " " + code[3:])  # spaces are fine
+    assert r.status_code == 302 and c.get("/dashboard").status_code == 200
+    other = anon()
+    with other.session_transaction() as s:
+        s["code_email"] = "code1@example.com"
+    assert post(other, "/login/code", code=code).status_code == 400  # used once, never again
+
+
+def test_five_wrong_codes_kill_the_code_and_old_codes_stop_working():
+    client("code2@example.com")
+    c = anon()
+    _, (first,) = ask_code(c, "code2@example.com")
+    _, (second,) = ask_code(c, "code2@example.com")
+    with c.session_transaction() as s:
+        s["csrf"] = "t"
+    if first[1] != second[1]:
+        assert post(c, "/login/code", code=first[1]).status_code == 400  # only the newest code works
+    bad = "000000" if second[1] != "000000" else "111111"
+    for _ in range(5):
+        post(c, "/login/code", code=bad)
+    r = post(c, "/login/code", code=second[1])
+    assert r.status_code == 400 and "no longer works" in r.get_data(as_text=True)
+
+
+def test_expired_code_does_not_work():
+    client("code3@example.com")
+    c = anon()
+    _, ((_, code),) = ask_code(c, "code3@example.com")
+    db = payday.connect()
+    db.execute("UPDATE login_codes SET expires_at='2000-01-01T00:00:00+00:00' WHERE email='code3@example.com'")
+    db.commit()
+    db.close()
+    with c.session_transaction() as s:
+        s["csrf"] = "t"
+    assert post(c, "/login/code", code=code).status_code == 400
+
+
+def test_no_code_is_sent_to_strangers_but_the_page_looks_the_same():
+    r, sent = ask_code(anon(), "stranger@example.com")  # not invited, and accounts already exist
+    assert r.headers["Location"].endswith("/login/code") and sent == []
+    assert rows("SELECT code_hash FROM login_codes WHERE email='stranger@example.com'")[0][0] is None
+    r, sent = ask_code(anon(), "not-an-email")
+    assert r.status_code == 400 and "Enter an email address" in r.get_data(as_text=True) and sent == []
+
+
+def test_five_code_requests_an_hour_per_email_known_or_not():
+    client("code4@example.com")
+    for email in ("code4@example.com", "nobody4@example.com"):
+        c = anon()
+        for _ in range(5):
+            assert ask_code(c, email)[0].status_code == 302
+        r, sent = ask_code(c, email)
+        assert r.status_code == 400 and "Too many codes" in r.get_data(as_text=True) and sent == []
+
+
+def test_first_account_then_invite_list_with_codes():
+    saved = fresh_db("codes.db")
+    try:
+        c = anon()
+        _, ((_, code),) = ask_code(c, "owner@ex.com")  # empty PayDay: the first person may join
+        with c.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c, "/login/code", code=code).status_code == 302
+        assert ask_code(anon(), "stranger@ex.com")[1] == []  # closed after the first account
+        os.environ["PAYDAY_SIGNUP_EMAILS"] = "Friend@Ex.com"
+        c = anon()
+        _, ((_, code),) = ask_code(c, "friend@ex.com")
+        with c.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c, "/login/code", code=code).status_code == 302
+        import sqlite3
+        db = sqlite3.connect(payday.app.config["DB"])
+        users = dict(db.execute("SELECT email, password_hash FROM users"))
+        db.close()
+        assert sorted(users) == ["friend@ex.com", "owner@ex.com"]
+        assert all(len(h) == 64 and "$" not in h for h in users.values())  # a random token, no password
+    finally:
+        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
+        payday.app.config["DB"] = saved
+
+
+def test_next_page_is_kept_through_sign_in_and_stays_on_this_site():
+    client("next@example.com")
+    for target, ends in (("/invoices/new", "/invoices/new"), ("https://evil.example/", "/invoices"), ("//evil.example/", "/invoices")):
+        c = anon()
+        c.get(f"/login?next={target}")
+        _, ((_, code),) = ask_code(c, "next@example.com")
+        with c.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c, "/login/code", code=code).headers["Location"].endswith(ends), target
+
+
+def test_dev_codes_are_opt_in_and_dev_server_only():
+    client("dev@example.com")
+    assert not ask_code(anon(), "dev@example.com")[1] == []  # default: emailed
+    os.environ["PAYDAY_DEV_CODES"] = "1"
+    try:
+        c = anon()
+        assert len(ask_code(c, "dev@example.com")[1]) == 1  # set, but not the dev server: still emailed
+        assert "your code is" not in c.get("/login/code").get_data(as_text=True)
+        payday.app.debug = True
+        c = anon()
+        r, sent = ask_code(c, "dev@example.com")
+        assert sent == []  # shown instead of emailed
+        page = c.get("/login/code").get_data(as_text=True)
+        code = re.search(r"your code is <strong>(\d{6})</strong>", page).group(1)
+        with c.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c, "/login/code", code=code).status_code == 302
+    finally:
+        payday.app.debug = False
+        os.environ.pop("PAYDAY_DEV_CODES", None)
+    payday.app.debug = True
+    try:
+        c = anon()
+        assert len(ask_code(c, "dev@example.com")[1]) == 1  # dev server without the setting: emailed, never shown
+        assert "your code is" not in c.get("/login/code").get_data(as_text=True)
+    finally:
+        payday.app.debug = False
+
+
+def with_provider(fn):
+    def run():
+        os.environ.update(GOOGLE_CLIENT_ID="gid", GOOGLE_CLIENT_SECRET="gsecret",
+                          MICROSOFT_CLIENT_ID="mid", MICROSOFT_CLIENT_SECRET="msecret",
+                          PAYDAY_BASE_URL="https://payday.example.org")
+        try:
+            fn()
+        finally:
+            for k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_SECRET", "PAYDAY_BASE_URL"):
+                os.environ.pop(k, None)
+    run.__name__ = fn.__name__
+    return run
+
+
+def start_oauth(c, name="google"):
+    r = c.get(f"/auth/{name}")
+    assert r.status_code == 302
+    from urllib.parse import parse_qs, urlparse
+    return parse_qs(urlparse(r.headers["Location"]).query)
+
+
+def finish_oauth(c, name, state, info):
+    saved = payday.oauth_userinfo
+    payday.oauth_userinfo = lambda n, code, verifier: info
+    try:
+        return c.get(f"/auth/{name}/callback?code=abc&state={state}")
+    finally:
+        payday.oauth_userinfo = saved
+
+
+@with_provider
+def test_google_sign_in_matches_the_existing_account():
+    client("goog@example.com")
+    before = rows("SELECT COUNT(*) FROM users")[0][0]
+    c = anon()
+    assert "Continue with Google" in c.get("/login").get_data(as_text=True)
+    q = start_oauth(c)
+    assert q["redirect_uri"] == ["https://payday.example.org/auth/google/callback"]  # from the setting, not the request
+    assert q["code_challenge_method"] == ["S256"] and q["state"][0]
+    r = finish_oauth(c, "google", q["state"][0], {"email": "Goog@Example.com", "email_verified": True, "name": "G"})
+    assert r.status_code == 302 and c.get("/dashboard").status_code == 200
+    assert rows("SELECT COUNT(*) FROM users")[0][0] == before  # matched, not a second account
+
+
+@with_provider
+def test_oauth_refuses_wrong_state_unverified_email_and_strangers():
+    client("goog2@example.com")
+    c = anon()
+    start_oauth(c)
+    r = finish_oauth(c, "google", "forged", {"email": "goog2@example.com", "email_verified": True})
+    assert r.headers["Location"].endswith("/login") and c.get("/dashboard").status_code == 302
+    c = anon()
+    q = start_oauth(c)
+    finish_oauth(c, "google", q["state"][0], {"email": "goog2@example.com", "email_verified": False})
+    assert c.get("/dashboard").status_code == 302
+    c = anon()
+    q = start_oauth(c)
+    finish_oauth(c, "google", q["state"][0], {"email": "stranger@example.com", "email_verified": "true"})
+    assert c.get("/dashboard").status_code == 302 and not rows("SELECT 1 FROM users WHERE email='stranger@example.com'")
+    c = anon()
+    q = start_oauth(c)
+    finish_oauth(c, "google", q["state"][0], {"email": "goog2@example.com", "email_verified": True})
+    replay = finish_oauth(c, "google", q["state"][0], {"email": "goog2@example.com", "email_verified": True})
+    assert replay.headers["Location"].endswith("/login")  # a state works once
+
+
+@with_provider
+def test_microsoft_personal_accounts_sign_in_without_a_verified_flag():
+    client("ms@outlook.com")
+    c = anon()
+    q = start_oauth(c, "microsoft")
+    assert "login.microsoftonline.com/consumers/" in c.get("/auth/microsoft").headers["Location"]
+    c = anon()
+    q = start_oauth(c, "microsoft")
+    finish_oauth(c, "microsoft", q["state"][0], {"email": "ms@outlook.com", "name": "M"})
+    assert c.get("/dashboard").status_code == 200
+
+
+def test_providers_are_hidden_and_closed_until_configured():
+    page = anon().get("/login").get_data(as_text=True)
+    assert "Continue with" not in page
+    assert anon().get("/auth/google").status_code == 404 and anon().get("/auth/nope").status_code == 404
+    os.environ.update(YAHOO_CLIENT_ID="y", YAHOO_CLIENT_SECRET="s")  # no PAYDAY_BASE_URL in production
+    try:
+        assert anon().get("/auth/yahoo").status_code == 404
+    finally:
+        os.environ.pop("YAHOO_CLIENT_ID", None)
+        os.environ.pop("YAHOO_CLIENT_SECRET", None)
+
+
+def test_sign_out_everywhere_ends_other_sessions_only():
+    here, there = client("all@example.com"), client("all@example.com")
+    assert there.get("/dashboard").status_code == 200
+    r = post(here, "/settings/sign-out-everywhere")
+    assert r.headers["Location"].endswith("/settings") and here.get("/dashboard").status_code == 200
+    assert there.get("/dashboard").status_code == 302
+
+
+def test_no_password_anywhere():
+    page = client("nopw@example.com").get("/settings").get_data(as_text=True) + anon().get("/login").get_data(as_text=True)
+    assert 'type="password"' not in page and "change_password" not in dir(payday) and "reset_password" not in dir(payday)
 
 
 if __name__ == "__main__":

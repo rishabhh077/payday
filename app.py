@@ -1,6 +1,8 @@
 """PayDay: invoices, accounts, reminders, sending, safety, settings. Polish 1 adds an in-app scheduler and a late-reminder guard."""
-import getpass
+import base64
 import hashlib
+import hmac
+import json
 import logging
 import os
 import re
@@ -10,6 +12,8 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import urllib.parse
+import urllib.request
 from contextlib import closing
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
@@ -20,7 +24,6 @@ from zoneinfo import ZoneInfo, available_timezones
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 from markupsafe import Markup
-from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 app.config["DB"] = os.environ.get("PAYDAY_DB", os.path.join(app.root_path, "payday.db"))
@@ -143,9 +146,8 @@ def health():
 
 # --- accounts ---------------------------------------------------------------
 
-PUBLIC = {"login", "signup", "static", "health"}
-MIN_PASSWORD = 8
-LOGIN_LIMIT, LOGIN_WINDOW = 5, timedelta(minutes=15)
+PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health"}
+CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
 
 
 def signup_emails():
@@ -154,9 +156,9 @@ def signup_emails():
     return None if raw is None else {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
-def pw_fingerprint(password_hash):
-    """What the cookie remembers of the password, without any of the real hash."""
-    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+def session_fingerprint(token):
+    """What the cookie remembers of the account's session token. Replacing the token signs out every session."""
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
 
 
 @app.before_request
@@ -165,11 +167,11 @@ def load_user():
     uid = session.get("uid")
     if uid:
         g.user = get_db().execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-        # The cookie carries a fingerprint of the password hash it was issued for, so changing or resetting the
-        # password signs out every other session.
-        if not g.user or session.get("pw") != pw_fingerprint(g.user["password_hash"]):
+        # users.password_hash holds a random session token now that PayDay has no passwords (older rows still hold
+        # an old password hash, which works the same way). The cookie carries its fingerprint.
+        if not g.user or session.get("pw") != session_fingerprint(g.user["password_hash"]):
             g.user = None
-            session.pop("uid", None)  # account gone, or the password changed since this sign-in
+            session.pop("uid", None)
     if g.user is None and request.endpoint not in PUBLIC:
         # Secure by default: every route needs a signed-in user unless listed in PUBLIC.
         if request.endpoint is None:
@@ -186,95 +188,246 @@ def safe_next(target):
 
 
 def sign_in(user_id):
+    target = session.get("next")
     session.clear()  # new session on every sign-in, with a fresh CSRF token
     session["uid"] = user_id
-    session["pw"] = pw_fingerprint(get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0])
+    session["pw"] = session_fingerprint(get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0])
+    return redirect(safe_next(target))
 
 
 CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."
 
-# Checked against when the email is unknown, so the response time does not reveal which emails exist.
-DUMMY_HASH = generate_password_hash("not-a-real-password")
+
+def may_sign_in(db, email):
+    """True for an existing account, or for an email allowed to create one."""
+    if db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+        return True
+    invited = signup_emails()
+    if invited is not None:
+        return email in invited
+    return db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
 
 
-@app.route("/signup", methods=["GET", "POST"])
-def signup():
-    if g.user:
-        return redirect(url_for("invoices"))
-    errors, v = {}, {}
-    if request.method == "POST":
-        v = {"name": request.form.get("name", "").strip(),
-             "email": request.form.get("email", "").strip().lower()}
-        password = request.form.get("password", "")
-        if not EMAIL.match(v["email"]):
-            errors["email"] = "Enter an email address, like name@example.com."
-        if len(password) < MIN_PASSWORD:
-            errors["password"] = f"Use at least {MIN_PASSWORD} characters."
-        invited = signup_emails()
-        if not errors and invited is not None and v["email"] not in invited:
-            errors["email"] = CLOSED
-        if not errors:
-            db = get_db()
-            try:
-                user_id = db.execute(
-                    "INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?)",
-                    (v["email"], generate_password_hash(password), v["name"], now())).lastrowid
-            except sqlite3.IntegrityError:
-                errors["email"] = "That email already has an account. Sign in instead."
-            else:
-                # No invite list: only the first account. Counted after the insert, inside the write lock, so two
-                # people signing up at once cannot both become "first".
-                if invited is None and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
-                    db.rollback()
-                    errors["email"] = CLOSED
-            if not errors:
-                db.commit()
-                sign_in(user_id)
-                flash("Welcome to PayDay.")
-                return redirect(url_for("invoices"))
-    return render_template("signup.html", v=v, errors=errors), 400 if errors else 200
-
-
-def locked_out(db, email):
-    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
-    return db.execute("SELECT COUNT(*) FROM login_failures WHERE email=? AND at > ?", (email, since)).fetchone()[0] >= LOGIN_LIMIT
-
-
-def record_failure(db, email):
-    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).isoformat(timespec="seconds")
-    db.execute("DELETE FROM login_failures WHERE at <= ?", (since,))  # keeps the table small
-    db.execute("INSERT INTO login_failures (email, at) VALUES (?, ?)", (email, now()))
+def find_or_create_user(db, email, name=""):
+    """The account for a proven email, created on first sign-in if allowed. Returns its id, or None if closed."""
+    row = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+    if row:
+        return row["id"]
+    invited = signup_emails()
+    if invited is not None and email not in invited:
+        return None
+    user_id = db.execute("INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?)",
+                         (email, secrets.token_hex(32), name[:100], now())).lastrowid
+    # No invite list: only the first account. Counted after the insert, inside the write lock, so two people
+    # signing up at once cannot both become "first".
+    if invited is None and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
+        db.rollback()
+        return None
     db.commit()
+    return user_id
 
 
-LOCKED = "Too many wrong passwords. Wait 15 minutes, then try again."
+@app.route("/signup")
+def signup():
+    return redirect(url_for("login"))  # sign-up and sign-in are one step now
+
+
+# --- sign-in with Google, Microsoft or Yahoo (OAuth 2 + OpenID Connect) ------
+# Each provider is on only when <NAME>_CLIENT_ID and <NAME>_CLIENT_SECRET are set. Callback URL to register with
+# each provider: PAYDAY_BASE_URL + /auth/<name>/callback, e.g. https://payday.example.org/auth/google/callback.
+
+PROVIDERS = {
+    "google": {"label": "Google", "scope": "openid email profile",
+               "auth": "https://accounts.google.com/o/oauth2/v2/auth",
+               "token": "https://oauth2.googleapis.com/token",
+               "userinfo": "https://openidconnect.googleapis.com/v1/userinfo"},
+    # "consumers" = personal Outlook/Hotmail/Live accounts only. Work and school accounts can claim any email
+    # address without proving it, so they sign in with an emailed code instead.
+    "microsoft": {"label": "Microsoft", "scope": "openid email profile",
+                  "auth": "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize",
+                  "token": "https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
+                  "userinfo": "https://graph.microsoft.com/oidc/userinfo"},
+    "yahoo": {"label": "Yahoo", "scope": "openid email profile",
+              "auth": "https://api.login.yahoo.com/oauth2/request_auth",
+              "token": "https://api.login.yahoo.com/oauth2/get_token",
+              "userinfo": "https://api.login.yahoo.com/openid/v1/userinfo"},
+}
+
+
+class OAuthError(Exception):
+    pass
+
+
+def base_url():
+    """The public address, for callback URLs. Never taken from the request in production: a forged Host header
+    would send sign-in codes elsewhere. The dev server may fall back to the request."""
+    url = os.environ.get("PAYDAY_BASE_URL", "").rstrip("/")
+    return url or (request.host_url.rstrip("/") if app.debug else "")
+
+
+def provider_on(name):
+    up = name.upper()
+    return bool(os.environ.get(f"{up}_CLIENT_ID") and os.environ.get(f"{up}_CLIENT_SECRET") and base_url())
+
+
+def callback_url(name):
+    return f"{base_url()}/auth/{name}/callback"
+
+
+def oauth_userinfo(name, code, verifier):
+    """Swap the one-time code for an access token, then ask the provider who signed in. Both calls go straight to
+    the provider over https, so the answer can be trusted without checking token signatures."""
+    p, up = PROVIDERS[name], name.upper()
+    form = urllib.parse.urlencode({
+        "grant_type": "authorization_code", "code": code, "redirect_uri": callback_url(name),
+        "client_id": os.environ[f"{up}_CLIENT_ID"], "client_secret": os.environ[f"{up}_CLIENT_SECRET"],
+        "code_verifier": verifier}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(p["token"], data=form, headers={"Accept": "application/json"}), timeout=15) as r:
+            token = json.load(r)["access_token"]
+        req = urllib.request.Request(p["userinfo"], headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except (OSError, ValueError, KeyError) as e:
+        raise OAuthError(f"{type(e).__name__}: {e}") from e
+
+
+@app.get("/auth/<name>")
+def oauth_start(name):
+    if name not in PROVIDERS or not provider_on(name):
+        abort(404)
+    state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    session["oauth"] = {"name": name, "state": state, "verifier": verifier}
+    if request.args.get("next"):
+        session["next"] = request.args["next"]
+    params = {"client_id": os.environ[f"{name.upper()}_CLIENT_ID"], "response_type": "code",
+              "redirect_uri": callback_url(name), "scope": PROVIDERS[name]["scope"], "state": state,
+              "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"}
+    return redirect(f"{PROVIDERS[name]['auth']}?{urllib.parse.urlencode(params)}")
+
+
+@app.get("/auth/<name>/callback")
+def oauth_callback(name):
+    started = session.pop("oauth", None)  # used once, whatever happens next
+    label = PROVIDERS.get(name, {}).get("label", "that provider")
+    if (name not in PROVIDERS or not started or started["name"] != name
+            or not secrets.compare_digest(request.args.get("state", ""), started["state"])):
+        flash("That sign-in link was not valid. Please try again.")
+        return redirect(url_for("login"))
+    if not request.args.get("code"):
+        flash(f"Signing in with {label} was cancelled.")
+        return redirect(url_for("login"))
+    try:
+        info = oauth_userinfo(name, request.args["code"], started["verifier"])
+    except OAuthError as e:
+        log.warning("sign-in with %s failed: %s", name, e)
+        flash(f"Could not sign in with {label}. Please try again.")
+        return redirect(url_for("login"))
+    email = str(info.get("email") or "").strip().lower()
+    verified = info.get("email_verified") in (True, "true", "True") or name == "microsoft"  # see PROVIDERS note
+    if not EMAIL.match(email) or not verified:
+        flash(f"{label} did not confirm an email address for that account. Use the emailed code instead.")
+        return redirect(url_for("login"))
+    user_id = find_or_create_user(get_db(), email, str(info.get("name") or ""))
+    if user_id is None:
+        flash(CLOSED)
+        return redirect(url_for("login"))
+    return sign_in(user_id)
+
+
+# --- sign-in with a code sent by email ----------------------------------------
+
+def code_hash(email, code):
+    return hmac.new(app.secret_key.encode(), f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def dev_codes():
+    """Opt-in for local work without email: PAYDAY_DEV_CODES=1 on the dev server shows the code on the page instead of
+    emailing it. Never on a real server, which runs without the debug server."""
+    return app.debug and os.environ.get("PAYDAY_DEV_CODES") == "1"
+
+
+def send_code(email, code):
+    msg = EmailMessage()
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain=sender_domain())
+    msg["To"] = email  # always the person signing in, whatever the sending mode
+    msg["Subject"] = f"Your PayDay sign-in code: {code}"
+    msg.set_content(f"Your PayDay sign-in code is {code}.\n\nIt works once, for the next 10 minutes. "
+                    "If you did not ask for it, you can ignore this email.\n")
+    smtp_send(msg)
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if g.user:
         return redirect(url_for("invoices"))
+    if request.args.get("next"):
+        session["next"] = request.args["next"]
     error, email = None, ""
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         db = get_db()
-        # Counted per typed email, known or not, so the lockout does not reveal which emails have accounts.
-        # shortcut: anyone can lock a real user out for 15 minutes by typing wrong passwords; add a per-IP
-        # limit at the proxy if that becomes a nuisance.
-        if locked_out(db, email):
-            error = LOCKED
+        hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        if not EMAIL.match(email):
+            error = "Enter an email address, like name@example.com."
+        elif db.execute("SELECT COUNT(*) FROM login_codes WHERE email=? AND created_at > ?",
+                        (email, hour_ago)).fetchone()[0] >= CODE_REQUESTS_PER_HOUR:
+            error = "Too many codes asked for this email. Wait an hour, then try again."
         else:
-            user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-            ok = check_password_hash(user["password_hash"] if user else DUMMY_HASH, request.form.get("password", ""))
-            if user and ok:
-                db.execute("DELETE FROM login_failures WHERE email=?", (email,))
+            db.execute("DELETE FROM login_codes WHERE created_at <= ?", (hour_ago,))  # keeps the table small
+            # A request is recorded for every email, so the limit and the next page look the same whether or not
+            # the email has an account. Only a person allowed in actually gets a code.
+            code = f"{secrets.randbelow(10**6):06d}" if may_sign_in(db, email) else None
+            expires = (datetime.now(timezone.utc) + CODE_TTL).isoformat(timespec="seconds")
+            db.execute("INSERT INTO login_codes (email, code_hash, created_at, expires_at) VALUES (?,?,?,?)",
+                       (email, code and code_hash(email, code), now(), expires))
+            db.commit()
+            if code and not dev_codes():
+                try:
+                    send_code(email, code)
+                except SendError as e:
+                    log.error("sign-in code not sent: %s", e)
+                    error = "PayDay could not send the email. Try again in a few minutes."
+            if not error:
+                session["code_email"] = email
+                if code and dev_codes():
+                    session["dev_code"] = code
+                return redirect(url_for("login_code"))
+    providers = [(n, p["label"]) for n, p in PROVIDERS.items() if provider_on(n)]
+    return render_template("login.html", email=email, error=error, providers=providers), 400 if error else 200
+
+
+@app.route("/login/code", methods=["GET", "POST"])
+def login_code():
+    email = session.get("code_email")
+    if not email:
+        return redirect(url_for("login"))
+    error = None
+    if request.method == "POST":
+        typed = re.sub(r"\D", "", request.form.get("code", ""))
+        db = get_db()
+        row = db.execute("SELECT rowid, * FROM login_codes WHERE email=? ORDER BY rowid DESC LIMIT 1", (email,)).fetchone()
+        live = (row and row["code_hash"] and not row["used"] and row["attempts"] < CODE_TRIES
+                and row["expires_at"] > now())
+        if live and hmac.compare_digest(row["code_hash"], code_hash(email, typed)):
+            db.execute("UPDATE login_codes SET used=1 WHERE rowid=?", (row["rowid"],))
+            db.commit()
+            user_id = find_or_create_user(db, email)
+            if user_id is None:
+                error = CLOSED
+            else:
+                return sign_in(user_id)
+        else:
+            if live:
+                db.execute("UPDATE login_codes SET attempts=attempts+1 WHERE rowid=?", (row["rowid"],))
                 db.commit()
-                sign_in(user["id"])
-                return redirect(safe_next(request.form.get("next") or request.args.get("next")))
-            record_failure(db, email)
-            error = "That email and password do not match."
-    return render_template("login.html", email=email, error=error,
-                           next=request.form.get("next") or request.args.get("next") or ""), 400 if error else 200
+            left = CODE_TRIES - row["attempts"] - 1 if live else 0
+            error = (f"That code is not right. {left} tries left." if left > 0
+                     else "That code no longer works. Ask for a new one.")
+    return render_template("login_code.html", email=email, error=error,
+                           dev_code=session.get("dev_code") if dev_codes() else None), 400 if error else 200
 
 
 @app.post("/logout")
@@ -827,50 +980,22 @@ def saved_settings(db, u):
     return {"name": u["name"], "time_zone": u["time_zone"], **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
 
 
-def render_settings(v, errors, pw_errors=None):
+def render_settings(v, errors):
     shown = {k: v[k] or DEFAULT_TEMPLATES[k] for k in TEMPLATE_KINDS}
     previews = {k: fill(shown[k], *SAMPLE) for k in TEMPLATE_KINDS}
-    return render_template("settings.html", v=v, errors=errors, pw_errors=pw_errors or {}, previews=previews,
+    return render_template("settings.html", v=v, errors=errors, previews=previews,
                            zones=sorted(available_timezones()), variables=VARIABLES,
-                           live=live_mode()), 400 if errors or pw_errors else 200
+                           live=live_mode()), 400 if errors else 200
 
 
-@app.route("/settings/password", methods=["POST"])
-def change_password():
-    db, u = get_db(), g.user
-    new, errors = request.form.get("new_password", ""), {}
-    # Shares the sign-in lockout, so a stolen cookie cannot be used to guess the current password.
-    if locked_out(db, u["email"]):
-        errors["current_password"] = LOCKED
-    elif not check_password_hash(u["password_hash"], request.form.get("current_password", "")):
-        record_failure(db, u["email"])
-        errors["current_password"] = "That is not your current password."
-    if len(new) < MIN_PASSWORD:
-        errors["new_password"] = f"Use at least {MIN_PASSWORD} characters."
-    elif new != request.form.get("new_password_again", ""):
-        errors["new_password_again"] = "The two new passwords do not match."
-    if errors:
-        return render_settings(saved_settings(db, u), {}, errors)
-    db.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new), u["id"]))
-    db.execute("DELETE FROM login_failures WHERE email=?", (u["email"],))  # like a successful sign-in
+@app.post("/settings/sign-out-everywhere")
+def sign_out_everywhere():
+    db = get_db()
+    db.execute("UPDATE users SET password_hash=? WHERE id=?", (secrets.token_hex(32), g.user["id"]))
     db.commit()
-    sign_in(u["id"])  # this browser stays signed in; every other session is now signed out
-    flash("Password changed.")
-    return redirect(url_for("settings"))
-
-
-def reset_password(email, password):
-    """Set a new password and clear the email's failed sign-ins. Returns False if there is no such account."""
-    if len(password) < MIN_PASSWORD:
-        raise ValueError(f"Use at least {MIN_PASSWORD} characters.")
-    email, db = email.strip().lower(), connect()
-    try:
-        done = db.execute("UPDATE users SET password_hash=? WHERE email=?", (generate_password_hash(password), email)).rowcount
-        db.execute("DELETE FROM login_failures WHERE email=?", (email,))
-        db.commit()
-        return bool(done)
-    finally:
-        db.close()
+    flash("Signed out on every other device.")
+    session["next"] = url_for("settings")
+    return sign_in(g.user["id"])  # this browser stays signed in
 
 
 def backup(dest):
@@ -890,7 +1015,7 @@ def backup(dest):
         raise
 
 
-CLI_COMMANDS = {"send-reminders", "reset-password", "backup"}
+CLI_COMMANDS = {"send-reminders", "backup"}
 
 init_db()
 # A command-line run is one job; it must not also start the background sender (the Docker image sets PAYDAY_SCHEDULER=1).
@@ -899,21 +1024,6 @@ if os.environ.get("PAYDAY_SCHEDULER") == "1" and (sys.argv[1:2] or [""])[0] not 
 
 if __name__ == "__main__":
     # Strict: no arguments starts the dev server; anything else must be a known command with the right arguments.
-    if sys.argv[1:2] == ["reset-password"] and len(sys.argv) == 3:
-        email = sys.argv[2].strip().lower()
-        with closing(connect()) as db:
-            known = db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone()
-        if not known:
-            sys.exit(f"No account for {email}.")
-        password = getpass.getpass("New password: ")
-        if password != getpass.getpass("New password again: "):
-            sys.exit("The two passwords do not match.")
-        try:
-            reset_password(email, password)
-        except ValueError as e:
-            sys.exit(str(e))
-        print(f"Password reset for {email}.")
-        sys.exit(0)
     if sys.argv[1:2] == ["backup"] and len(sys.argv) == 3:
         try:
             backup(sys.argv[2])
@@ -927,6 +1037,6 @@ if __name__ == "__main__":
         print(f"sent {s}, failed attempts {f} (retried hourly, up to {MAX_ATTEMPTS} tries each)")
         sys.exit(1 if f else 0)
     if sys.argv[1:]:
-        print("usage: app.py [send-reminders | backup FILE | reset-password EMAIL]", file=sys.stderr)
+        print("usage: app.py [send-reminders | backup FILE]", file=sys.stderr)
         sys.exit(2)
     app.run(debug=True, port=int(os.environ.get("PORT", 5055)))

@@ -1,0 +1,38 @@
+# Sends due reminders every 15 minutes for the free cloud setup (deploy/FREE-CLOUD.md), where the website sleeps.
+# Needs these repository secrets: DATABASE_URL, BREVO_API_KEY, SMTP_FROM (or the SMTP_ ones), and the variable
+# PAYDAY_SEND_TO_CLIENTS. Without DATABASE_URL it does nothing, so forks and unconfigured copies stay quiet.
+# GitHub turns scheduled jobs off after 60 days without activity in the repository; the dashboard then warns
+# about late reminders, and "Enable workflow" on the Actions page turns it back on.
+name: reminders
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"   # off the hour, when GitHub is least likely to delay or drop runs
+  workflow_dispatch:
+concurrency: reminders
+permissions:
+  contents: read
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: Send due reminders
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          PAYDAY_SEND_TO_CLIENTS: ${{ vars.PAYDAY_SEND_TO_CLIENTS }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "DATABASE_URL is not set, so there is nothing to send. See deploy/FREE-CLOUD.md."
+            exit 0
+          fi
+          python app.py send-reminders

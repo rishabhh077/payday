@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app. Phase 10 adds a kit and a guide for putting it online on Oracle Cloud's free tier.
+Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app. Phase 10 adds a kit and a guide for putting it online on Oracle Cloud's free tier. Phase 11 adds a no-card free setup: Postgres on Neon, the website on Render, reminders from GitHub Actions and email through Brevo.
 
 Notes on reminders:
 
@@ -52,7 +52,9 @@ Notes on settings and reminder text:
 
 ## Put it online
 
-[deploy/DEPLOY.md](deploy/DEPLOY.md) walks through running PayDay for free on an Oracle Cloud server: the server, opening its ports, a free web address, email, the Google, Microsoft and Yahoo sign-in apps, https, daily backups and uptime checks. The files it uses are in `deploy/`: `compose.yaml` (PayDay plus Caddy for https), `Caddyfile`, `.env.example` (every setting, to copy to `deploy/.env`, which is never committed), `backup.sh` and `duckdns.sh`.
+**For free with no card:** [deploy/FREE-CLOUD.md](deploy/FREE-CLOUD.md) runs PayDay on Neon (a free Postgres database), Render (the website, which sleeps when idle) and GitHub Actions (sends reminders every 15 minutes), with email through Brevo. PayDay uses Postgres whenever `DATABASE_URL` is set, and SQLite otherwise, so your Mac and the tests need nothing new. With `DATABASE_URL` set, `SECRET_KEY` must be set too. `BREVO_API_KEY` sends through Brevo's web API instead of SMTP.
+
+**On a server of your own:** [deploy/DEPLOY.md](deploy/DEPLOY.md) walks through running PayDay for free on an Oracle Cloud server: the server, opening its ports, a free web address, email, the Google, Microsoft and Yahoo sign-in apps, https, daily backups and uptime checks. The files it uses are in `deploy/`: `compose.yaml` (PayDay plus Caddy for https), `Caddyfile`, `.env.example` (every setting, to copy to `deploy/.env`, which is never committed), `backup.sh` and `duckdns.sh`.
 
 ## Install it as an app
 

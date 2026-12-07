@@ -13,6 +13,10 @@
 {% endif %}
 {% endcall %}
 
+{% if late %}
+<p class="flash warn" role="alert">{{ late }} reminder{{ "s are" if late != 1 else " is" }} more than an hour late. The reminder sender may have stopped: check that it is running.</p>
+{% endif %}
+
 {% if failed %}
 <h2>Reminders that did not send <span class="tag coral">{{ failed|length }}</span></h2>
 <div class="sheet">

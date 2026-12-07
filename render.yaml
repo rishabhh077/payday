@@ -1,0 +1,28 @@
+# Render Blueprint for PayDay's free cloud setup (see deploy/FREE-CLOUD.md).
+# The data lives in Neon (DATABASE_URL); reminders are sent by .github/workflows/reminders.yml.
+services:
+  - type: web
+    name: payday
+    runtime: docker
+    plan: free
+    region: singapore            # closest Render region to India; put the Neon database in Singapore too
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true      # made once by Render and kept; signs sign-in cookies
+      - key: PAYDAY_HTTPS
+        value: "1"
+      - key: PAYDAY_SCHEDULER
+        value: "1"               # also sends due reminders while the site is awake; the GitHub job covers the rest
+      - key: DATABASE_URL
+        sync: false              # Render asks for these when you create the service
+      - key: PAYDAY_BASE_URL
+        sync: false
+      - key: PAYDAY_SIGNUP_EMAILS
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: PAYDAY_SEND_TO_CLIENTS
+        value: "0"

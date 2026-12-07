@@ -1,0 +1,107 @@
+# Putting PayDay online for free, with no card
+
+This runs PayDay on three free services, none of which asks for a card:
+
+- **Neon** keeps the data (a Postgres database).
+- **Render** runs the website. On the free plan it sleeps after 15 minutes without visitors, and the next visit takes up to a minute to wake it.
+- **GitHub Actions** sends the reminders every 15 minutes, even while the website sleeps.
+
+Email goes through **Brevo**, also free.
+
+Free plans change. If any of these asks for a card when you sign up, stop there and look for another option before going on.
+
+**Secrets go only into Neon, Render, Brevo and GitHub.** Never paste a connection address, key or password into a chat, an issue or a commit.
+
+## 1. The database: Neon
+
+1. Sign up at [neon.com](https://neon.com) with your GitHub account.
+2. Create a project named `payday`. For the region, choose **Asia Pacific (Singapore)**, the same region Render will use.
+3. Open **Connect** and copy the connection string. It looks like `postgresql://user:password@ep-....neon.tech/neondb?sslmode=require`. Keep it somewhere private for steps 3 and 4.
+
+PayDay creates its tables by itself the first time it starts.
+
+## 2. Email: Brevo
+
+1. Sign up at [brevo.com](https://www.brevo.com).
+2. Add and verify the address your reminders will come from (Senders, Domains & Dedicated IPs, then Senders). This becomes `SMTP_FROM`.
+3. Create an **API key** (SMTP & API, then API Keys). It starts with `xkeysib-`. This becomes `BREVO_API_KEY`. Use an API key, not an SMTP key: PayDay talks to Brevo over https, which works even where email ports are blocked.
+
+## 3. The reminder job: GitHub secrets
+
+This needs **admin** access to the repository. Only the owner (or an admin) can add secrets.
+
+1. In the repository, open Settings, then Secrets and variables, then Actions.
+2. Under **Secrets**, add:
+   - `DATABASE_URL`: the Neon connection string
+   - `BREVO_API_KEY`: the Brevo API key
+   - `SMTP_FROM`: the verified sender address
+3. Under **Variables**, add `PAYDAY_SEND_TO_CLIENTS` with the value `0` (test mode: every reminder goes to the account owner's own address).
+4. Open the Actions tab, choose **reminders**, and click **Run workflow** once to check it. It should finish green.
+
+Secrets stay hidden even in a public repository: they are not shown in logs, and other people's copies of the repository don't get them.
+
+From now on the job runs at 7, 22, 37 and 52 minutes past every hour. GitHub can run it a few minutes late.
+
+## 4. The website: Render
+
+1. Sign up at [render.com](https://render.com) with your GitHub account.
+2. Create the website one of two ways:
+   - **If you are an admin of the repository:** New, then Blueprint, pick the PayDay repository, and Render reads `render.yaml`. It asks for the values marked "sync: false" and generates `SECRET_KEY` itself. New commits to `main` deploy automatically.
+   - **Otherwise:** New, then Web Service, then "Public Git Repository", and paste `https://github.com/rishabhh077/payday`. Choose language **Docker**, region **Singapore**, instance type **Free**, and add the settings below yourself. With this way, you deploy new versions by hand ("Manual Deploy").
+3. The settings (Environment):
+
+   | Key | Value |
+   |---|---|
+   | `DATABASE_URL` | the Neon connection string |
+   | `SECRET_KEY` | click "Generate" (Blueprint does this for you). Never change it later, or everyone is signed out |
+   | `PAYDAY_HTTPS` | `1` |
+   | `PAYDAY_SCHEDULER` | `1` |
+   | `PAYDAY_SIGNUP_EMAILS` | your own email, then anyone else allowed to join, separated by commas |
+   | `BREVO_API_KEY` | the Brevo API key |
+   | `SMTP_FROM` | the verified sender address |
+   | `PAYDAY_SEND_TO_CLIENTS` | `0` |
+   | `PAYDAY_BASE_URL` | leave empty for now |
+
+4. Create it and wait for the first deploy. Render shows your address, such as `https://payday-abcd.onrender.com`.
+5. Set `PAYDAY_BASE_URL` to that address (with `https://`, nothing after it) and save. Render deploys again.
+6. Open `https://payday-abcd.onrender.com/health`. It should show `{"ok": true}`. The first visit after a quiet spell can take up to a minute.
+
+## 5. Sign in
+
+Open your address, type your email, and use the code that arrives. The first account is yours. Then open Settings and follow "Install PayDay as an app" on your phone.
+
+## 6. The sign-in buttons (optional)
+
+These are the same steps as in [DEPLOY.md](DEPLOY.md), step 7, with your Render address as `PAYDAY_BASE_URL`. For example, the Google callback is `https://payday-abcd.onrender.com/auth/google/callback`. Put each client ID and secret into Render's Environment settings.
+
+## 7. Backups
+
+- **Recent mistakes:** Neon keeps a short history (6 hours on the free plan when this was written). In Neon, Branches, then Restore, you can wind the database back to a moment in that window.
+- **Your own copy:** on your Mac, in the PayDay folder, run these to save the whole database as one SQLite file. The first line asks for the connection string without showing it or saving it in your history:
+
+  ```bash
+  read -s DATABASE_URL; export DATABASE_URL
+  ```
+
+  ```bash
+  .venv/bin/python app.py backup payday-backup-$(date +%F).db
+  ```
+
+  Do it weekly, and keep the files somewhere private: they hold people's emails and invoices. Never commit them or upload them to GitHub. The file opens with any SQLite tool, and PayDay itself can run on it locally.
+
+## 8. Keeping the reminder job alive
+
+GitHub turns off scheduled jobs in a repository that has had no commits or other activity for 60 days. When that happens, PayDay's dashboard shows "reminders are more than an hour late". Turn the job back on in the Actions tab ("reminders", then "Enable workflow").
+
+If a reminder fails to send, that run shows red in the Actions tab, and GitHub may email the repository's owner. The dashboard also shows the failure and its reason.
+
+## 9. Going live with clients
+
+When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to `1` in **both** places: Render's Environment settings and the GitHub variable. Start with one invoice whose client email is an address you own.
+
+## What is different from the Oracle setup
+
+- There is no always-on server, so there is nothing to keep updated or patch.
+- The site sleeps when idle: the first visit after a quiet spell is slow.
+- Reminders come from GitHub, every 15 minutes, sometimes a few minutes late.
+- The backup is a command you run on your Mac, not a nightly job.

@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app.
+Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app. Phase 10 adds a kit and a guide for putting it online on Oracle Cloud's free tier.
 
 Notes on reminders:
 
@@ -49,6 +49,10 @@ Notes on settings and reminder text:
 - Each text can use `{client_name}`, `{amount}`, `{currency}` and `{due_date}`. Any other `{word}` is refused when you save. Below each box you see how it reads for an example invoice. Clear a box to go back to the default wording.
 - **Send reminder now** (on an open invoice) sends one straight away, logged like the others, and shown in the invoice's reminder list as "Manual". It uses the "before" wording until the due date has passed, and the "after" wording from then on. A failed manual send is retried like any other.
 - While PayDay is in test mode, every email, manual ones included, goes to your own address and not the client's.
+
+## Put it online
+
+[deploy/DEPLOY.md](deploy/DEPLOY.md) walks through running PayDay for free on an Oracle Cloud server: the server, opening its ports, a free web address, email, the Google, Microsoft and Yahoo sign-in apps, https, daily backups and uptime checks. The files it uses are in `deploy/`: `compose.yaml` (PayDay plus Caddy for https), `Caddyfile`, `.env.example` (every setting, to copy to `deploy/.env`, which is never committed), `backup.sh` and `duckdns.sh`.
 
 ## Install it as an app
 

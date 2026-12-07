@@ -119,9 +119,31 @@ def csrf_field():
 app.jinja_env.globals["csrf_field"] = csrf_field
 
 
+@app.after_request
+def security_headers(resp):
+    # No other site may frame PayDay (click tricks); forms only post back here.
+    resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    if os.environ.get("PAYDAY_HTTPS") == "1":
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return resp
+
+
+@app.get("/health")
+def health():
+    """For an uptime checker: 200 when the app answers and the database is readable."""
+    try:
+        get_db().execute("SELECT 1 FROM users LIMIT 1").fetchall()
+    except sqlite3.Error:
+        return {"ok": False}, 503
+    return {"ok": True}
+
+
 # --- accounts ---------------------------------------------------------------
 
-PUBLIC = {"login", "signup", "static"}
+PUBLIC = {"login", "signup", "static", "health"}
 MIN_PASSWORD = 8
 LOGIN_LIMIT, LOGIN_WINDOW = 5, timedelta(minutes=15)
 
@@ -414,6 +436,9 @@ def sender_domain():
     return sender.rpartition("@")[2] if "@" in sender else "payday.local"  # never None: that would do a slow hostname lookup
 
 
+OPT_OUT = "If you would rather not get these reminders, reply to this email and let me know."
+
+
 def build_message(user, inv, kind, body=None):
     due = date.fromisoformat(inv["due_date"]).strftime("%d %b %Y")
     amount = money_text(inv["amount"])
@@ -428,12 +453,12 @@ def build_message(user, inv, kind, body=None):
         msg["To"] = inv["client_email"]
         msg["Reply-To"] = user["email"]  # the client's reply goes to the freelancer, not to the sending account
         msg["Subject"] = subject
-        msg.set_content(f"{text}\n\nThanks,\n{sign}\n")
+        msg.set_content(f"{text}\n\nThanks,\n{sign}\n\n--\n{OPT_OUT}\n")
     else:
         msg["To"] = user["email"]  # own address only
         msg["Subject"] = f"[PayDay test] {subject}"
         msg.set_content(f"PayDay test copy. This would be sent to {inv['client_name']} <{inv['client_email']}>. "
-                        f"It was sent to you only.\n\n----\n\n{text}\n\nThanks,\n{sign}\n")
+                        f"It was sent to you only.\n\n----\n\n{text}\n\nThanks,\n{sign}\n\n--\n{OPT_OUT}\n")
     return msg
 
 

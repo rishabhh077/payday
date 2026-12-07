@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup.
+Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code.
 
 Notes on reminders:
 
@@ -33,13 +33,13 @@ Notes on sending:
 Notes on accounts:
 
 - A paid or archived invoice can be reopened from its page. Cancelled reminders come back; reminders already sent stay sent.
-- Every page needs sign-in except sign up and sign in.
-- Someone else's invoice returns "not found", the same as one that does not exist.
-- Passwords are stored hashed, and must be at least 8 characters.
-- **Sign-up is invite-only.** Without `PAYDAY_SIGNUP_EMAILS`, only the very first account can be created. Set it to a comma-separated list of emails to let those people sign up; when it is set, it applies to the first account too, so a stranger cannot claim a fresh server first.
-- Five wrong passwords for one email lock sign-in for that email for 15 minutes. This counts unknown emails too, so it does not reveal who has an account. Anyone can trigger it for a known email, so it can lock a real user out for 15 minutes.
-- **Change your password** on the Settings page (current password, then the new one twice). It signs you out of every other browser.
-- **Forgotten password:** whoever runs PayDay resets it from the command line: `python app.py reset-password you@example.com` (in Docker: `docker exec -it payday python app.py reset-password you@example.com`). It asks for the new password twice, so it stays out of shell history, and also clears that email's sign-in lockout. It never starts the reminder sender. Everyone signed in with the old password is signed out. There are no emailed reset links.
+- **No passwords.** People sign in with Google, Microsoft (personal Outlook, Hotmail and Live accounts) or Yahoo, or with a 6-digit code emailed to them, which works with any email address. The first sign-in creates the account, if the invite rules allow it.
+- Every page needs sign-in except the sign-in pages and `/health`.
+- Emailed codes work once, for 10 minutes. Five wrong tries end a code, and the newest code replaces older ones. Each email can ask for at most 5 codes an hour. Codes are only sent to existing accounts and invited emails; the next page looks the same either way, so it does not reveal who has an account.
+- Working locally without email: start the development server with `PAYDAY_DEV_CODES=1 .venv/bin/python app.py` and the code is shown on the page instead of emailed. It is off unless you set it, and it never works on a real server (Docker or gunicorn).
+- Work and school Microsoft accounts can claim any email address without proving it, so only personal Microsoft accounts get the button; work accounts use an emailed code.
+- **Signed in somewhere you shouldn't be?** Settings has "Sign out everywhere else".
+- **Turning on Google, Microsoft or Yahoo:** set `PAYDAY_BASE_URL` to the public address (for example `https://payday.example.org`), then `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (likewise `MICROSOFT_...` and `YAHOO_...`). Register `PAYDAY_BASE_URL/auth/google/callback` (and `/auth/microsoft/callback`, `/auth/yahoo/callback`) as the callback address with each provider. A button only appears once its provider is set up.
 - Dates use the signed-in user's time zone (default Asia/Kolkata).
 
 Notes on settings and reminder text:

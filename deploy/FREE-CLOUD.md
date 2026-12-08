@@ -97,7 +97,10 @@ If a reminder fails to send, that run shows red in the Actions tab, and GitHub m
 
 ### Keeping the website awake (optional)
 
-The "keep-awake" job opens your site's `/health` page every 10 minutes, so it never falls asleep and nobody waits a minute for it to start. To turn it on, add a repository **variable** (Settings, then Secrets and variables, then Actions, then Variables) named `PAYDAY_BASE_URL` with your Render address, the same value as in Render. Without that variable the job does nothing.
+The "keep-awake" job opens your site's stylesheet every 10 minutes, so it never falls asleep and nobody waits a minute for it to start. It skips `/health` on purpose: that page reads the database, and Neon's free plan has a monthly compute allowance that is used only while the database is awake. To turn it on:
+
+1. Add a repository **variable** (Settings, then Secrets and variables, then Actions, then Variables) named `PAYDAY_BASE_URL` with your Render address, the same value as in Render. Without that variable the job does nothing.
+2. In Render's Environment settings, change `PAYDAY_SCHEDULER` to `0`. A site that never sleeps would otherwise check the database for due reminders every 10 minutes, keeping Neon awake all day. The GitHub "reminders" job already sends them every 15 minutes. Put it back to `1` if you turn keep-awake off.
 
 - Render's free plan gives 750 hours a month. One site awake all month uses about 744, so this works for **one** free Render service on your account, not two.
 - GitHub sometimes starts scheduled jobs late, so the site may still nap now and then.

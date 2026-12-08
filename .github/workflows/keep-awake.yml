@@ -1,0 +1,26 @@
+# Opens the website's /health page every 10 minutes so Render's free plan (which sleeps after 15 idle minutes)
+# keeps it awake and visitors don't wait for it to start. See deploy/FREE-CLOUD.md, "Keeping the website awake".
+# Needs the repository variable PAYDAY_BASE_URL (the https://….onrender.com address). Without it the job does
+# nothing, so forks and unconfigured copies stay quiet. Delete this file to let the site sleep again.
+name: keep-awake
+on:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"   # off the hour, when GitHub is least likely to delay or drop runs
+  workflow_dispatch:
+concurrency: keep-awake
+permissions: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open /health
+        env:
+          PAYDAY_BASE_URL: ${{ vars.PAYDAY_BASE_URL }}
+        run: |
+          if [ -z "$PAYDAY_BASE_URL" ]; then
+            echo "PAYDAY_BASE_URL is not set, so there is nothing to keep awake. See deploy/FREE-CLOUD.md."
+            exit 0
+          fi
+          # A sleeping site can take a minute to answer; a red run after the retries means it is really down.
+          curl -fsS --max-time 90 --retry 2 --retry-delay 10 --retry-all-errors "${PAYDAY_BASE_URL%/}/health"

@@ -95,6 +95,15 @@ GitHub turns off scheduled jobs in a repository that has had no commits or other
 
 If a reminder fails to send, that run shows red in the Actions tab, and GitHub may email the repository's owner. The dashboard also shows the failure and its reason.
 
+### Keeping the website awake (optional)
+
+The "keep-awake" job opens your site's `/health` page every 10 minutes, so it never falls asleep and nobody waits a minute for it to start. To turn it on, add a repository **variable** (Settings, then Secrets and variables, then Actions, then Variables) named `PAYDAY_BASE_URL` with your Render address, the same value as in Render. Without that variable the job does nothing.
+
+- Render's free plan gives 750 hours a month. One site awake all month uses about 744, so this works for **one** free Render service on your account, not two.
+- GitHub sometimes starts scheduled jobs late, so the site may still nap now and then.
+- A red "keep-awake" run means the site did not answer for several minutes: check Render's Logs.
+- To let the site sleep again, delete `.github/workflows/keep-awake.yml` or press "Disable workflow" on the Actions page. The same 60-day rule above applies to this job.
+
 ## 9. Going live with clients
 
 When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to `1` in **both** places: Render's Environment settings and the GitHub variable. Start with one invoice whose client email is an address you own.
@@ -102,6 +111,6 @@ When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to
 ## What is different from the Oracle setup
 
 - There is no always-on server, so there is nothing to keep updated or patch.
-- The site sleeps when idle: the first visit after a quiet spell is slow.
+- The site sleeps when idle: the first visit after a quiet spell is slow, unless the keep-awake job is on (step 8).
 - Reminders come from GitHub, every 15 minutes, sometimes a few minutes late.
 - The backup is a command you run on your Mac, not a nightly job.

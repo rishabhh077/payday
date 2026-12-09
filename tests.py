@@ -1027,6 +1027,44 @@ def test_first_account_then_invite_list_with_codes():
         payday.app.config["DB"] = saved
 
 
+@sqlite_only
+def test_open_signup_lets_anyone_in_with_a_code_and_caps_emails_per_hour():
+    saved = fresh_db("open.db")
+    try:
+        c = client("owner@ex.com")  # the first account exists, so a stranger is turned away...
+        assert ask_code(anon(), "stranger@ex.com")[1] == []
+        os.environ["PAYDAY_SIGNUP_EMAILS"] = "owner@ex.com"  # ...and also by an invite list
+        assert ask_code(anon(), "stranger@ex.com")[1] == []
+        os.environ["PAYDAY_SIGNUP_OPEN"] = "1"  # ...until sign-up is open
+        c = anon()
+        _, ((_, code),) = ask_code(c, "stranger@ex.com")
+        with c.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c, "/login/code", code=code).status_code == 302
+        c2 = anon()
+        _, ((_, code2),) = ask_code(c2, "second@ex.com")  # a second newcomer is fine too
+        with c2.session_transaction() as s:
+            s["csrf"] = "t"
+        assert post(c2, "/login/code", code=code2).status_code == 302
+        import sqlite3
+        db = sqlite3.connect(payday.app.config["DB"])
+        assert sorted(r[0] for r in db.execute("SELECT email FROM users")) == ["owner@ex.com", "second@ex.com", "stranger@ex.com"]
+        db.close()
+        payday.OPEN_SIGNUP_CODES_PER_HOUR, cap = 3, payday.OPEN_SIGNUP_CODES_PER_HOUR
+        try:  # two codes already went out this hour; the third is allowed, then everyone must wait
+            assert len(ask_code(anon(), "n1@ex.com")[1]) == 1
+            r, sent = ask_code(anon(), "n2@ex.com")
+            assert r.status_code == 400 and "very busy" in r.get_data(as_text=True) and sent == []
+        finally:
+            payday.OPEN_SIGNUP_CODES_PER_HOUR = cap
+        os.environ.pop("PAYDAY_SIGNUP_OPEN")
+        assert ask_code(anon(), "n3@ex.com")[1] == []  # off again: closed again
+    finally:
+        os.environ.pop("PAYDAY_SIGNUP_OPEN", None)
+        os.environ.pop("PAYDAY_SIGNUP_EMAILS", None)
+        payday.app.config["DB"] = saved
+
+
 def test_next_page_is_kept_through_sign_in_and_stays_on_this_site():
     client("next@example.com")
     for target, ends in (("/invoices/new", "/invoices/new"), ("https://evil.example/", "/invoices"), ("//evil.example/", "/invoices")):

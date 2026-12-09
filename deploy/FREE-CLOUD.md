@@ -107,6 +107,17 @@ The "keep-awake" job opens your site's stylesheet every 10 minutes, so it never 
 - A red "keep-awake" run means the site did not answer for several minutes: check Render's Logs.
 - To let the site sleep again, delete `.github/workflows/keep-awake.yml` or press "Disable workflow" on the Actions page. The same 60-day rule above applies to this job.
 
+## Opening sign-up to everyone (optional)
+
+By default only the emails in `PAYDAY_SIGNUP_EMAILS` can create an account. Set `PAYDAY_SIGNUP_OPEN` to `1` in Render's Environment settings to let anyone join with an emailed code (or Google, Microsoft or Yahoo, if you set those up). Each person sees only their own invoices. Set it back to `0` (or delete it) to close sign-up again: people who already have an account stay in.
+
+Before you turn it on:
+
+- **Every email goes out from your sender address and shares one email quota.** Brevo's free plan sends about 300 a day for everyone together. Each new person's codes and every client reminder count. Get a custom sender domain first (the GitHub Student Pack includes one), or Gmail's spam filters will hold back mail from a Gmail sender.
+- **Limits built in:** one email address can ask for 5 codes an hour, each code allows 5 tries, and while sign-up is open, all emails together can ask for 60 codes an hour. Past that, people see "very busy" and try again later. This stops one person from using up the daily quota, but it also means a busy hour can lock out genuine newcomers.
+- **You are holding other people's clients' emails and invoices.** There is no way yet for someone to delete their own account, and only the database owner (you) can remove one.
+- **Free-tier room:** invoice files are stored in the Neon database (0.5 GB free), so many users with big PDFs will fill it.
+
 ## 9. Going live with clients
 
 When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to `1` in **both** places: Render's Environment settings and the GitHub variable. Start with one invoice whose client email is an address you own.

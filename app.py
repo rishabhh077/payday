@@ -256,12 +256,18 @@ def health():
 
 PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker"}
 CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
+OPEN_SIGNUP_CODES_PER_HOUR = 60  # all emails together; keeps one stranger from using up the free email quota
 
 
 def signup_emails():
     """PAYDAY_SIGNUP_EMAILS: who may create an account (comma-separated). Unset: only the very first account."""
     raw = os.environ.get("PAYDAY_SIGNUP_EMAILS")
     return None if raw is None else {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+def signup_open():
+    """PAYDAY_SIGNUP_OPEN=1: anyone who proves an email may create an account. Off unless set; beats the invite list."""
+    return os.environ.get("PAYDAY_SIGNUP_OPEN") == "1"
 
 
 def session_fingerprint(token):
@@ -310,6 +316,8 @@ def may_sign_in(db, email):
     """True for an existing account, or for an email allowed to create one."""
     if db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
         return True
+    if signup_open():
+        return True
     invited = signup_emails()
     if invited is not None:
         return email in invited
@@ -322,7 +330,7 @@ def find_or_create_user(db, email, name=""):
     if row:
         return row["id"]
     invited = signup_emails()
-    if invited is not None and email not in invited:
+    if not signup_open() and invited is not None and email not in invited:
         return None
     if POSTGRES:
         db.execute("LOCK TABLE users IN EXCLUSIVE MODE")  # SQLite's single writer gives this for free
@@ -330,7 +338,7 @@ def find_or_create_user(db, email, name=""):
                          (email, secrets.token_hex(32), name[:100], now())).fetchone()[0]
     # No invite list: only the first account. Counted after the insert, inside the write lock, so two people
     # signing up at once cannot both become "first".
-    if invited is None and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
+    if invited is None and not signup_open() and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1:
         db.rollback()
         return None
     db.commit()
@@ -485,6 +493,9 @@ def login():
         elif db.execute("SELECT COUNT(*) FROM login_codes WHERE email=? AND created_at > ?",
                         (email, hour_ago)).fetchone()[0] >= CODE_REQUESTS_PER_HOUR:
             error = "Too many codes asked for this email. Wait an hour, then try again."
+        elif signup_open() and db.execute("SELECT COUNT(*) FROM login_codes WHERE code_hash IS NOT NULL AND created_at > ?",
+                                          (hour_ago,)).fetchone()[0] >= OPEN_SIGNUP_CODES_PER_HOUR:
+            error = "PayDay is very busy right now. Try again in a few minutes."
         else:
             db.execute("DELETE FROM login_codes WHERE created_at <= ?", (hour_ago,))  # keeps the table small
             # A request is recorded for every email, so the limit and the next page look the same whether or not

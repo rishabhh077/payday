@@ -1330,6 +1330,7 @@ def test_service_worker_is_served_from_the_root_and_never_caches_private_pages()
     assert r.status_code == 200 and r.mimetype == "text/javascript" and r.headers["Cache-Control"] == "no-cache"
     js = r.get_data(as_text=True)
     assert 'mode !== "navigate"' in js and "offline.html" in js and "cache.put" not in js  # only the offline page is stored
+    assert 'event.request.method !== "GET"' in js  # form posts are left to the browser
     assert anon().get("/static/offline.html").status_code == 200
 
 

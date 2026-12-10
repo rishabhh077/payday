@@ -10,4 +10,5 @@ ENV PAYDAY_DB=/data/payday.db PAYDAY_SCHEDULER=1
 VOLUME /data
 EXPOSE 8000
 # Hosts such as Render say which port to use in $PORT; elsewhere it is 8000.
-CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT:-8000} --workers 2 app:app"]
+# One log line per request: method, path, status, seconds. No query string (sign-in providers put codes there) and no IP.
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT:-8000} --workers 2 --access-logfile - --access-logformat '%(m)s %(U)s %(s)s %(L)ss' app:app"]

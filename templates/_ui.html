@@ -22,9 +22,32 @@
   "detail": "M0 0H780C900 70 1000 170 975 310 955 440 850 505 720 515 580 525 470 590 320 580 200 572 90 596 0 588Z",
   "form": "M0 0H880C965 100 1000 240 940 370 890 480 790 500 680 520 540 545 430 520 300 560 180 596 70 574 0 600Z"
 } %}
+{#- The tide: the lower coast drifts in a slow swell. Every coast is the same twelve Bézier points after
+    "M0 0H…C"; they move in four groups (an anchor with its two handles, so the curve stays smooth),
+    from the right-hand bend to the bottom-left corner. Each group turns a small ellipse a quarter-turn
+    behind the one before, so a gentle wave runs along the edge. The top edge and its corner hold still.
+    reach = [x, y] in viewBox units per group; the loop is 24 steps of one sine, first step repeated last. -#}
+{% set tide_reach = [[0, 0], [7, 12], [15, 21], [15, 21], [0, 16]] %}
+{% set tide_sine = [0, 0.259, 0.5, 0.707, 0.866, 0.966, 1, 0.966, 0.866, 0.707, 0.5, 0.259,
+                    0, -0.259, -0.5, -0.707, -0.866, -0.966, -1, -0.966, -0.866, -0.707, -0.5, -0.259] %}
+{% macro tide_step(coast, k) -%}
+{%- set n = coasts[coast].replace("M", "").replace("H", " ").replace("C", " ").replace("Z", "").split() | map("int") | list -%}
+M{{ n[0] }} {{ n[1] }}H{{ n[2] }}C
+{%- for i in range(3, n | length, 2) -%}
+{%- set g = (i - 3) // 2 + 2 -%}{%- set g = g // 3 -%}
+{%- set j = (k - 6 * (g - 1)) % 24 -%}
+{%- set x = n[i] + tide_reach[g][0] * tide_sine[(j + 6) % 24] -%}
+{%- set y = n[i + 1] + tide_reach[g][1] * tide_sine[j] -%}
+{{ " " if i > 3 }}{{ "%g" | format(x | round(1)) }} {{ "%g" | format(y | round(1)) }}
+{%- endfor -%}
+Z
+{%- endmacro %}
 {% macro land(coast="list") %}
 <div class="headland">
-  <svg class="lobe" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true"><path d="{{ coasts[coast] }}"/></svg>
+  <svg class="lobe" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true">
+    <path class="lobe-still" d="{{ coasts[coast] }}"/>
+    <path class="lobe-tide" d="{{ coasts[coast] }}"><animate attributeName="d" dur="13s" repeatCount="indefinite" values="{% for k in range(25) %}{{ tide_step(coast, k % 24) }}{{ ";" if not loop.last }}{% endfor %}"/></path>
+  </svg>
   {{ caller() }}
 </div>
 {% endmacro %}

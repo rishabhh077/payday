@@ -249,6 +249,7 @@ def security_headers(resp):
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Server"] = "PayDay"  # no free version fingerprint for scanners
     # Signed-in pages must not come back from the browser cache after sign-out.
     if request.endpoint not in ("static", "manifest", "service_worker"):
         resp.headers["Cache-Control"] = "no-store"
@@ -691,8 +692,14 @@ def parse_invoice(form):
     errors = {}
     if not v["client_name"]:
         errors["client_name"] = "Enter the client's name."
-    if not EMAIL.match(v["client_email"]):
+    elif len(v["client_name"]) > 120:
+        errors["client_name"] = "Keep the client's name under 120 characters."
+    if len(v["client_email"]) > 254:
+        errors["client_email"] = "That email address is too long."
+    elif not EMAIL.match(v["client_email"]):
         errors["client_email"] = "Enter an email address, like name@example.com."
+    if len(v["description"]) > 200:
+        errors["description"] = "Keep the description under 200 characters."
     try:
         minor = int((Decimal(v["amount"]) * 100).to_integral_value())
     except (ArithmeticError, ValueError):  # covers bad text, NaN, Infinity and decimal overflow
@@ -1159,7 +1166,10 @@ def invoice_file(invoice_id):
 
 @app.post("/invoices/<int:invoice_id>/file/delete")
 def remove_invoice_file(invoice_id):
-    get_invoice(invoice_id)
+    inv = get_invoice(invoice_id)
+    if inv["status"] != "open":  # a paid or archived invoice keeps its file, like its other fields
+        flash("Only an open invoice can change its file. Reopen it first.")
+        return redirect(url_for("invoice", invoice_id=invoice_id))
     db = get_db()
     db.execute("DELETE FROM invoice_files WHERE invoice_id=?", (invoice_id,))
     db.commit()

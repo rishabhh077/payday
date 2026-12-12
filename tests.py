@@ -1639,6 +1639,33 @@ def test_signed_in_pages_are_not_cached_and_scripts_need_the_nonce():
     assert c.get("/invoices").headers["Cache-Control"] == "no-store"
 
 
+def test_names_and_descriptions_are_capped_on_the_server():
+    _, errors = payday.parse_invoice({**GOOD, "client_name": "N" * 121})
+    assert "client_name" in errors
+    _, errors = payday.parse_invoice({**GOOD, "description": "D" * 201})
+    assert "description" in errors
+    _, errors = payday.parse_invoice({**GOOD, "client_email": "a" * 250 + "@example.com"})
+    assert "client_email" in errors
+    v, errors = payday.parse_invoice({**GOOD, "client_name": "N" * 120, "description": "D" * 200})
+    assert not errors  # the limit itself is allowed
+
+
+def test_a_paid_invoice_keeps_its_file():
+    c = client("paidfile@example.com")
+    upload(c, "/invoices/new", PDF, "kept.pdf", client_name="Keep me")
+    inv = rows("SELECT id FROM invoices WHERE client_name='Keep me'")[0][0]
+    assert post(c, f"/invoices/{inv}/paid").status_code == 302
+    page = c.get(f"/invoices/{inv}").get_data(as_text=True)
+    assert f"/invoices/{inv}/file/delete" not in page  # no Remove button once the invoice is settled
+    post(c, f"/invoices/{inv}/file/delete")  # and the route refuses it too
+    assert stored_file(inv)["filename"] == "kept.pdf"
+
+
+def test_the_server_header_does_not_name_the_stack():
+    c = client()
+    assert c.get("/dashboard").headers["Server"] == "PayDay"
+
+
 def test_first_visitor_cannot_claim_a_public_instance():
     saved = fresh_db("public.db")
     os.environ["PAYDAY_BASE_URL"] = "https://payday.example.org"

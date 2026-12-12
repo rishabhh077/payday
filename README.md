@@ -74,6 +74,8 @@ python3 -m venv .venv
 
 Then open http://localhost:5055. The database is one file, `payday.db`, created on first run.
 
+An older `payday.db` (or Postgres database) is upgraded in place when the app starts, before it answers a request. `schema_version` in the database records which steps have run, each runs once, and a failed one changes nothing. Invoices written by the first version of PayDay, before accounts existed, have no owner: they go to the only account, or to the first account that signs in. If the database already has several accounts, PayDay cannot tell whose they are, so it leaves them untouched and prints how many it found.
+
 ## Test it
 
 ```bash

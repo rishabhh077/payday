@@ -69,15 +69,21 @@ else:
     app.secret_key = _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
-# An invoice PDF or photo; email adds about 37%, still well under providers' limits. Vercel refuses requests over 4.5 MB
-# before the app sees them, so there the limit leaves room for the rest of the form.
-MAX_MB = 3 if os.environ.get("VERCEL") else 10
+# An invoice PDF or photo, capped at 5 MB: a bigger blob fills Neon's small free storage and, after base64
+# expansion (about +37%), sits close to Brevo's message limit. Vercel refuses requests over 4.5 MB before the
+# app sees them, so there the limit stays smaller and leaves room for the rest of the form.
+MAX_MB = 3 if os.environ.get("VERCEL") else 5
 MAX_FILE = MAX_MB * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE + 1024 * 1024  # the file plus the rest of the form
 log = logging.getLogger("payday.reminders")
 log.setLevel(logging.INFO)
 if not log.handlers:
     log.addHandler(logging.StreamHandler())
+
+
+def scrub(text):
+    """A log line may keep the operational fact but not a person's address: anything email-shaped is masked."""
+    return re.sub(r"[\w.+-]+@[\w.-]+\.\w+", "***", str(text))
 
 
 # --- database ---------------------------------------------------------------
@@ -141,8 +147,13 @@ class PostgresDB:
 def connect():
     if POSTGRES:
         return PostgresDB()
+    # WAL lets readers carry on while a writer commits, and busy_timeout waits a moment instead of failing at once:
+    # two gunicorn workers plus the scheduler can otherwise meet as "database is locked". SQLite-only, Postgres
+    # has its own locking and does not take these.
     db = sqlite3.connect(app.config["DB"])
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("PRAGMA foreign_keys = ON")
     return db
 
@@ -218,13 +229,29 @@ app.jinja_env.globals["csrf_field"] = csrf_field
 app.jinja_env.globals["max_mb"] = MAX_MB
 
 
+@app.before_request
+def new_csp_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+
 @app.after_request
 def security_headers(resp):
     # No other site may frame PayDay (click tricks); forms only post back here.
-    resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
+    # default-src and script-src make an injected script useless: only our nonce runs.
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        f"script-src 'self' 'nonce-{getattr(g, 'csp_nonce', secrets.token_urlsafe(16))}'; "
+        "style-src 'self' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
+    )
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "same-origin"
+    # Signed-in pages must not come back from the browser cache after sign-out.
+    if request.endpoint not in ("static", "manifest", "service_worker"):
+        resp.headers["Cache-Control"] = "no-store"
     if os.environ.get("PAYDAY_HTTPS") == "1":
         resp.headers["Strict-Transport-Security"] = "max-age=31536000"
     return resp
@@ -276,6 +303,29 @@ def send_reminders_task():
 PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker", "send_reminders_task"}
 CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
 OPEN_SIGNUP_CODES_PER_HOUR = 60  # all emails together; keeps one stranger from using up the free email quota
+# One connection asking for codes for many known addresses could burn the daily email quota in minutes, so the
+# sign-in form also counts attempts per IP address. The per-email limit alone only slows a single mailbox down.
+LOGIN_IP_PER_HOUR = 10
+_ip_attempts = {}  # ip -> [timestamps of attempts in this process]; no schema change, per worker
+
+
+def ip_attempts_last_hour(ip, at=None):
+    """Codes asked for from this connection in the last hour. Stale entries everywhere are dropped as we go,
+    so a flood of addresses cannot grow the counter without bound."""
+    at = at or now()
+    cut = (datetime.fromisoformat(at) - timedelta(hours=1)).isoformat(timespec="seconds")
+    for key, stamps in list(_ip_attempts.items()):
+        fresh = [s for s in stamps if s > cut]
+        if fresh:
+            _ip_attempts[key] = fresh
+        else:
+            del _ip_attempts[key]
+    return _ip_attempts.get(ip, [])
+
+
+def note_ip_attempt(ip, at=None):
+    at = at or now()
+    _ip_attempts[ip] = ip_attempts_last_hour(ip, at) + [at]
 
 
 def signup_emails():
@@ -331,6 +381,11 @@ def sign_in(user_id):
 CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."
 
 
+def public_deployment():
+    """True when this instance is clearly reachable by strangers, so first-visitor bootstrap must be off."""
+    return bool(os.environ.get("PAYDAY_BASE_URL") or os.environ.get("PAYDAY_HTTPS") == "1")
+
+
 def may_sign_in(db, email):
     """True for an existing account, or for an email allowed to create one."""
     if db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
@@ -340,7 +395,9 @@ def may_sign_in(db, email):
     invited = signup_emails()
     if invited is not None:
         return email in invited
-    return db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    # Empty instance, no invite list: fine on a laptop, not on a public host,
+    # where whoever signs in first would own the instance.
+    return not public_deployment() and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
 
 
 def find_or_create_user(db, email, name=""):
@@ -458,7 +515,7 @@ def oauth_callback(name):
     try:
         info = oauth_userinfo(name, request.args["code"], started["verifier"])
     except OAuthError as e:
-        log.warning("sign-in with %s failed: %s", name, e)
+        log.warning("sign-in with %s failed: %s", name, scrub(e))
         flash(f"Could not sign in with {label}. Please try again.")
         return redirect(url_for("login"))
     email = str(info.get("email") or "").strip().lower()
@@ -507,7 +564,12 @@ def login():
         email = request.form.get("email", "").strip().lower()
         db = get_db()
         hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
-        if not EMAIL.match(email):
+        ip = request.remote_addr or "unknown"
+        if len(ip_attempts_last_hour(ip)) >= LOGIN_IP_PER_HOUR:
+            # Always on, whatever PAYDAY_SIGNUP_OPEN says: the limit is on the connection, not on one mailbox.
+            error = (f"Too many sign-in codes asked for from this connection: {LOGIN_IP_PER_HOUR} an hour is the "
+                     "limit. Wait an hour, then try again.")
+        elif not EMAIL.match(email):
             error = "Enter an email address, like name@example.com."
         elif db.execute("SELECT COUNT(*) FROM login_codes WHERE email=? AND created_at > ?",
                         (email, hour_ago)).fetchone()[0] >= CODE_REQUESTS_PER_HOUR:
@@ -516,6 +578,7 @@ def login():
                                           (hour_ago,)).fetchone()[0] >= OPEN_SIGNUP_CODES_PER_HOUR:
             error = "PayDay is very busy right now. Try again in a few minutes."
         else:
+            note_ip_attempt(ip)
             db.execute("DELETE FROM login_codes WHERE created_at <= ?", (hour_ago,))  # keeps the table small
             # A request is recorded for every email, so the limit and the next page look the same whether or not
             # the email has an account. Only a person allowed in actually gets a code.
@@ -528,7 +591,7 @@ def login():
                 try:
                     send_code(email, code)
                 except SendError as e:
-                    log.error("sign-in code not sent: %s", e)
+                    log.error("sign-in code not sent: %s", scrub(e))
                     error = "PayDay could not send the email. Try again in a few minutes."
             if not error:
                 session["code_email"] = email
@@ -666,13 +729,16 @@ def schedule_for(due_date, kind, tz):
 
 
 def sync_reminders(db, invoice_id, due_date, tz):
-    """Make the reminder rows match the invoice's due date. Sent reminders are never touched."""
+    """Make the reminder rows match the invoice's due date. Sent reminders are never touched, and a reminder that
+    failed for good stays failed: only the user's own "Send reminder now" retries it."""
     ts = now()
     for kind in REMINDER_DAYS:
         want = schedule_for(due_date, kind, tz)
         row = db.execute("SELECT * FROM reminders WHERE invoice_id=? AND type=?", (invoice_id, kind)).fetchone()
         if row and (row["status"] == "sent" or row["last_error"] == IN_FLIGHT):
             continue  # sent, or may have been sent: never put it back in the queue
+        if row and row["status"] == "failed":
+            continue  # gave up after MAX_ATTEMPTS: only an explicit "Send reminder now" retries it, never a reschedule
         if row is None:
             if want:
                 db.execute("INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) VALUES (?,?,?,?)",
@@ -689,7 +755,8 @@ def sync_reminders(db, invoice_id, due_date, tz):
 
 
 def cancel_reminders(db, invoice_id):
-    """Stop all pending reminders, used when an invoice is paid or archived."""
+    """Stop all pending reminders, used when an invoice is paid or archived. A reminder already claimed by a
+    sending run is in-flight, not pending: send_due_reminders re-reads the invoice and cancels it there."""
     n = db.execute("UPDATE reminders SET status='cancelled' WHERE invoice_id=? AND status='pending'", (invoice_id,)).rowcount
     if n:
         log.info("reminders cancelled: invoice=%s count=%s", invoice_id, n)
@@ -892,6 +959,15 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                                         (inv["id"],)).fetchone()
                 msg = build_message(user, inv, kind, template_body(db, user["id"], kind), attachment)
                 to_addr = msg["To"]
+                # The claim only stops the other runs: the user can still mark this invoice paid or archived in the
+                # window up to here. Re-read it and drop the reminder rather than mail about a settled invoice.
+                fresh = db.execute("SELECT status FROM invoices WHERE id=?", (r["invoice_id"],)).fetchone()
+                if not fresh or fresh["status"] != "open":
+                    db.execute("UPDATE reminders SET status='cancelled', last_error=? WHERE id=?",
+                               ("Not sent: the invoice is no longer open.", r["id"]))
+                    db.commit()
+                    log.info("reminder skipped, invoice no longer open: invoice=%s type=%s", r["invoice_id"], r["type"])
+                    continue
                 smtp_send(msg)
             except Exception as e:  # noqa: BLE001 - any failure must be recorded, never crash the run
                 db.rollback()  # Postgres refuses further statements after a failed one; the claim is already committed
@@ -899,19 +975,21 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                 tries = r["attempts"] + 1  # the claim above already counted this attempt
                 if tries >= MAX_ATTEMPTS:
                     db.execute("UPDATE reminders SET status='failed', last_error=? WHERE id=?", (str(e)[:500], r["id"]))
-                    log.error("reminder failed for good: invoice=%s type=%s attempts=%s error=%s", r["invoice_id"], r["type"], tries, e)
+                    log.error("reminder failed for good: invoice=%s type=%s attempts=%s error=%s",
+                              r["invoice_id"], r["type"], tries, scrub(e))
                 else:
                     retry_at = (datetime.fromisoformat(t) + RETRY_DELAY).isoformat(timespec="seconds")
                     db.execute("UPDATE reminders SET status='pending', scheduled_for=?, last_error=? WHERE id=?",
                                (retry_at, str(e)[:500], r["id"]))
-                    log.warning("reminder failed, retrying at %s: invoice=%s type=%s attempt=%s error=%s", retry_at, r["invoice_id"], r["type"], tries, e)
+                    log.warning("reminder failed, retrying at %s: invoice=%s type=%s attempt=%s error=%s",
+                                retry_at, r["invoice_id"], r["type"], tries, scrub(e))
                 db.commit()
                 failed += 1
                 continue
             db.execute("UPDATE reminders SET status='sent', sent_at=?, last_error=NULL WHERE id=?", (t, r["id"]))
             log_attempt(db, r["id"], t, to_addr, None)
             db.commit()
-            log.info("reminder sent: invoice=%s type=%s to=%s", r["invoice_id"], r["type"], to_addr)
+            log.info("reminder sent: invoice=%s type=%s outcome=sent", r["invoice_id"], r["type"])
             sent += 1
     finally:
         if own:
@@ -1319,4 +1397,9 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         print("usage: app.py [send-reminders | backup FILE]", file=sys.stderr)
         sys.exit(2)
-    app.run(debug=True, port=int(os.environ.get("PORT", 5055)))
+    # The Werkzeug debugger is a remote code execution console: opt in only.
+    app.run(
+        host=os.environ.get("PAYDAY_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", 5055)),
+        debug=os.environ.get("PAYDAY_DEBUG") == "1",
+    )

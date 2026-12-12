@@ -17,7 +17,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="PayDay">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<script>if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("{{ url_for('service_worker') }}"));</script>
+<script nonce="{{ g.csp_nonce }}">if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("{{ url_for('service_worker') }}"));</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>

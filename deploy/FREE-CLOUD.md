@@ -114,7 +114,7 @@ By default only the emails in `PAYDAY_SIGNUP_EMAILS` can create an account. Set 
 Before you turn it on:
 
 - **Every email goes out from your sender address and shares one email quota.** Brevo's free plan sends about 300 a day for everyone together. Each new person's codes and every client reminder count. Get a custom sender domain first (the GitHub Student Pack includes one), or Gmail's spam filters will hold back mail from a Gmail sender.
-- **Limits built in:** one email address can ask for 5 codes an hour, each code allows 5 tries, and while sign-up is open, all emails together can ask for 60 codes an hour. Past that, people see "very busy" and try again later. This stops one person from using up the daily quota, but it also means a busy hour can lock out genuine newcomers.
+- **Limits built in:** one email address can ask for 5 codes an hour, one connection can ask for 10 an hour whatever the addresses, each code allows 5 tries, and while sign-up is open, all emails together can ask for 60 codes an hour. Past that, people see "very busy" and try again later. This stops one person from using up the daily quota, but it also means a busy hour can lock out genuine newcomers.
 - **You are holding other people's clients' emails and invoices.** There is no way yet for someone to delete their own account, and only the database owner (you) can remove one.
 - **Free-tier room:** invoice files are stored in the Neon database (0.5 GB free), so many users with big PDFs will fill it.
 

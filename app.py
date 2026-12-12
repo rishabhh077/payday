@@ -69,7 +69,10 @@ else:
     app.secret_key = _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
-MAX_FILE = 10 * 1024 * 1024  # an invoice PDF or photo; email adds about 37%, still well under providers' limits
+# An invoice PDF or photo; email adds about 37%, still well under providers' limits. Vercel refuses requests over 4.5 MB
+# before the app sees them, so there the limit leaves room for the rest of the form.
+MAX_MB = 3 if os.environ.get("VERCEL") else 10
+MAX_FILE = MAX_MB * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE + 1024 * 1024  # the file plus the rest of the form
 log = logging.getLogger("payday.reminders")
 log.setLevel(logging.INFO)
@@ -212,6 +215,7 @@ def csrf_field():
 
 
 app.jinja_env.globals["csrf_field"] = csrf_field
+app.jinja_env.globals["max_mb"] = MAX_MB
 
 
 @app.after_request
@@ -252,9 +256,24 @@ def health():
     return {"ok": True}
 
 
+TASK_BATCH = 10  # a mail call may take 20 s, and a host such as Vercel stops a request after 300 s
+
+
+@app.get("/tasks/send-reminders")
+def send_reminders_task():
+    """For a timer on hosts where no background thread survives (Vercel). Off unless CRON_SECRET is set."""
+    secret = os.environ.get("CRON_SECRET")
+    if not secret:
+        abort(404)
+    if not secrets.compare_digest(request.headers.get("Authorization", "").encode(), f"Bearer {secret}".encode()):
+        abort(401)
+    sent, failed = send_due_reminders(limit=TASK_BATCH)
+    return {"sent": sent, "failed": failed}
+
+
 # --- accounts ---------------------------------------------------------------
 
-PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker"}
+PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker", "send_reminders_task"}
 CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
 OPEN_SIGNUP_CODES_PER_HOUR = 60  # all emails together; keeps one stranger from using up the free email quota
 
@@ -594,7 +613,7 @@ def parse_file(upload):
         return None, None
     data = upload.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
-        return None, "That file is bigger than 10 MB."
+        return None, f"That file is bigger than {MAX_MB} MB."
     for magic, mime, ext in FILE_TYPES:
         if data.startswith(magic):
             name = re.split(r"[\\/]", upload.filename)[-1]  # last part only, whatever the sender's path style
@@ -833,11 +852,11 @@ MAX_ATTEMPTS = 3  # R6: the first try plus two retries
 RETRY_DELAY = timedelta(hours=1)
 
 
-def send_due_reminders(db=None, at=None, only_id=None):
+def send_due_reminders(db=None, at=None, only_id=None, limit=None):
     """Send every pending reminder whose time has come. Returns (sent, failed attempts).
 
     A failed attempt is retried an hour later until MAX_ATTEMPTS, then marked failed. `at` is for tests;
-    `only_id` sends just that one reminder (used by the manual send)."""
+    `only_id` sends just that one reminder (used by the manual send); `limit` leaves the rest for the next run."""
     t = at or now()
     own = db is None
     db = db or connect()
@@ -847,7 +866,7 @@ def send_due_reminders(db=None, at=None, only_id=None):
             "SELECT r.id, r.type, r.attempts, r.invoice_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
             "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (CAST(? AS BIGINT) IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
-        for r in due:
+        for r in due[:limit]:
             # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until
             # the outcome is recorded: if the process dies mid-send, it stays on the dashboard and is never resent.
             claimed = db.execute("UPDATE reminders SET attempts=attempts+1, status='failed', last_error=? "
@@ -1072,7 +1091,7 @@ def remove_invoice_file(invoice_id):
 
 @app.errorhandler(413)
 def too_big(_e):
-    flash("That file is bigger than 10 MB. Nothing was saved.")
+    flash(f"That file is bigger than {MAX_MB} MB. Nothing was saved.")
     return redirect(request.path if request.method == "GET" else request.full_path.rstrip("?"))
 
 

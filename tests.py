@@ -556,6 +556,28 @@ def test_scheduler_sends_each_reminder_once():
     assert len(box.msgs) == 1
 
 
+def test_timer_url_needs_the_secret_and_sends_due_reminders():
+    inv = _post_invoice(client("timer@example.com"), "2099-06-10")
+    _make_due(inv, "none")  # clears other tests' leftovers
+    _make_due(inv)
+    box = _Outbox()
+    saved = _with_outbox(box)
+    c, url = payday.app.test_client(), "/tasks/send-reminders"
+    try:
+        os.environ.pop("CRON_SECRET", None)
+        assert c.get(url, headers={"Authorization": "Bearer "}).status_code == 404  # off until a secret is set
+        os.environ["CRON_SECRET"] = "s3cret"
+        assert c.get(url).status_code == 401
+        assert c.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert not box.msgs
+        r = c.get(url, headers={"Authorization": "Bearer s3cret"})
+        assert r.status_code == 200 and r.get_json() == {"sent": 1, "failed": 0}
+    finally:
+        os.environ.pop("CRON_SECRET", None)
+        payday.smtp_send = saved
+    assert len(box.msgs) == 1
+
+
 def test_before_due_is_not_sent_once_the_due_date_has_passed():
     c = client("pol2@example.com")
     inv = _post_invoice(c, "2099-06-10")
@@ -1352,7 +1374,7 @@ def test_server_settings_template_covers_every_setting_the_app_reads():
     template = open(os.path.join(here, "deploy", ".env.example")).read()
     listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
     not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
-                       "SMTP_SECURITY", "DATABASE_URL"}  # set by the image or compose, dev-only, rarely changed, or free-cloud only
+                       "SMTP_SECURITY", "DATABASE_URL", "VERCEL", "CRON_SECRET"}  # the last two are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
     assert used - not_for_servers - listed == set(), used - not_for_servers - listed
     gitignore = open(os.path.join(here, ".gitignore")).read()
     assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed

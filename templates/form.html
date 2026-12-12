@@ -28,7 +28,7 @@
   {{ field("due_date", "Due date", type="date", attrs="required") }}
   {{ field("description", "What it is for", hint="Optional", attrs='maxlength="200"') }}
   <div class="field">
-    <label for="invoice_file">The invoice itself <span class="hint">Optional. PDF, PNG or JPG, up to 10 MB. Sent with every reminder.</span></label>
+    <label for="invoice_file">The invoice itself <span class="hint">Optional. PDF, PNG or JPG, up to {{ max_mb }} MB. Sent with every reminder.</span></label>
     <input type="file" id="invoice_file" name="invoice_file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
       {% if errors.get('invoice_file') %}aria-invalid="true" aria-describedby="invoice_file-error"{% endif %}>
     {% if inv and has_file %}<p class="hint">This invoice already has a file. Choosing a new one replaces it.</p>{% endif %}

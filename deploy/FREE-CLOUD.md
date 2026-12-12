@@ -122,6 +122,14 @@ Before you turn it on:
 
 When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to `1` in **both** places: Render's Environment settings and the GitHub variable. Start with one invoice whose client email is an address you own.
 
+## Hosting on Vercel instead of Render
+
+Import the repository at vercel.com (Hobby plan, free). `vercel.json` places it in Singapore, next to the database.
+
+1. In Settings, then Environment Variables, add `DATABASE_URL`, `SECRET_KEY`, `BREVO_API_KEY`, `SMTP_FROM`, `PAYDAY_HTTPS=1`, `PAYDAY_SEND_TO_CLIENTS`, `PAYDAY_SIGNUP_EMAILS`, `PAYDAY_BASE_URL` (your `https://...vercel.app` address) and `CRON_SECRET` (a long random text). Redeploy. Leave `PAYDAY_SCHEDULER` unset: nothing keeps running between requests.
+2. Reminders: at [cron-job.org](https://cron-job.org) (free), call `https://your-address.vercel.app/tasks/send-reminders` every 10 minutes with the request header `Authorization: Bearer <CRON_SECRET>`. It answers `{"sent": 0, "failed": 0}`. Vercel's own daily timer in `vercel.json` is only a backup.
+3. On Vercel an attached invoice file can be at most 3 MB.
+
 ## What is different from the Oracle setup
 
 - There is no always-on server, so there is nothing to keep updated or patch.

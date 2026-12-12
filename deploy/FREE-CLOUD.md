@@ -95,18 +95,6 @@ GitHub turns off scheduled jobs in a repository that has had no commits or other
 
 If a reminder fails to send, that run shows red in the Actions tab, and GitHub may email the repository's owner. The dashboard also shows the failure and its reason.
 
-### Keeping the website awake (optional)
-
-The "keep-awake" job opens your site's stylesheet every 10 minutes, so it never falls asleep and nobody waits a minute for it to start. It skips `/health` on purpose: that page reads the database, and Neon's free plan has a monthly compute allowance that is used only while the database is awake. To turn it on:
-
-1. Add a repository **variable** (Settings, then Secrets and variables, then Actions, then Variables) named `PAYDAY_BASE_URL` with your Render address, the same value as in Render. Without that variable the job does nothing.
-2. In Render's Environment settings, change `PAYDAY_SCHEDULER` to `0`. A site that never sleeps would otherwise check the database for due reminders every 10 minutes, keeping Neon awake all day. The GitHub "reminders" job already sends them every 15 minutes. Put it back to `1` if you turn keep-awake off.
-
-- Render's free plan gives 750 hours a month. One site awake all month uses about 744, so this works for **one** free Render service on your account, not two.
-- GitHub sometimes starts scheduled jobs late, so the site may still nap now and then.
-- A red "keep-awake" run means the site did not answer for several minutes: check Render's Logs.
-- To let the site sleep again, delete `.github/workflows/keep-awake.yml` or press "Disable workflow" on the Actions page. The same 60-day rule above applies to this job.
-
 ## Opening sign-up to everyone (optional)
 
 By default only the emails in `PAYDAY_SIGNUP_EMAILS` can create an account. Set `PAYDAY_SIGNUP_OPEN` to `1` in Render's Environment settings to let anyone join with an emailed code (or Google, Microsoft or Yahoo, if you set those up). Each person sees only their own invoices. Set it back to `0` (or delete it) to close sign-up again: people who already have an account stay in.
@@ -133,6 +121,6 @@ Import the repository at vercel.com (Hobby plan, free). `vercel.json` places it 
 ## What is different from the Oracle setup
 
 - There is no always-on server, so there is nothing to keep updated or patch.
-- The site sleeps when idle: the first visit after a quiet spell is slow, unless the keep-awake job is on (step 8).
+- The site sleeps when idle: the first visit after a quiet spell is slow.
 - Reminders come from GitHub, every 15 minutes, sometimes a few minutes late.
 - The backup is a command you run on your Mac, not a nightly job.

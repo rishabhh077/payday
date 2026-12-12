@@ -1503,6 +1503,36 @@ def test_tests_never_use_an_exported_database_url():
     assert payday.DATABASE_URL in ("", os.environ.get("TEST_DATABASE_URL", ""))
 
 
+def test_signed_in_pages_are_not_cached_and_scripts_need_the_nonce():
+    c = client()
+    r = c.get("/dashboard")
+    assert r.headers["Cache-Control"] == "no-store"
+    csp = r.headers["Content-Security-Policy"]
+    assert "default-src 'self'" in csp and "script-src 'self' 'nonce-" in csp
+    nonce = re.search(r'<script nonce="([^"]+)"', r.get_data(as_text=True)).group(1)
+    assert f"'nonce-{nonce}'" in csp  # the one inline script is allowed, nothing else is
+    assert "no-store" not in c.get("/static/style.css").headers.get("Cache-Control", "")
+    assert c.get("/sw.js").headers["Cache-Control"] == "no-cache"
+    # No app endpoint should ever let an authenticated page be reused from the cache.
+    assert c.get("/invoices").headers["Cache-Control"] == "no-store"
+
+
+def test_first_visitor_cannot_claim_a_public_instance():
+    saved = fresh_db("public.db")
+    os.environ["PAYDAY_BASE_URL"] = "https://payday.example.org"
+    try:
+        db = payday.connect()
+        try:
+            assert payday.may_sign_in(db, "stranger@ex.com") is False
+        finally:
+            db.close()
+        assert payday.public_deployment() is True
+    finally:
+        os.environ.pop("PAYDAY_BASE_URL", None)
+        payday.app.config["DB"] = saved
+    assert payday.public_deployment() is False  # a laptop still lets the first person in
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

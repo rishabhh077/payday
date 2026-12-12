@@ -13,8 +13,8 @@
   h1 { margin: 0 0 12px; font-size: clamp(2.5rem, 9vw, 4.5rem); line-height: 0.95; letter-spacing: -0.04em; }
   p { margin: 0; max-width: 32ch; }
   main { padding: 32px 24px; }
-  button { margin-top: 20px; min-height: 44px; padding: 8px 20px; border: 0; border-radius: 999px; background: #F5E211; color: var(--ink); font: inherit; cursor: pointer; }
-  button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+  .button { display: inline-block; margin-top: 20px; min-height: 44px; box-sizing: border-box; padding: 9px 20px; border-radius: 999px; background: #F5E211; color: var(--ink); text-decoration: none; }
+  .button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
 </style>
 </head>
 <body>
@@ -24,7 +24,7 @@
   </div>
   <main>
     <p>Your reminders still go out on time: they are sent by the PayDay server, not by this device.</p>
-    <button type="button" onclick="location.reload()">Try again</button>
+    <a class="button" href="">Try again</a>
   </main>
 </body>
 </html>

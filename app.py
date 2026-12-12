@@ -229,6 +229,12 @@ app.jinja_env.globals["csrf_field"] = csrf_field
 app.jinja_env.globals["max_mb"] = MAX_MB
 
 
+# The offline page is a static file, so it cannot carry a per-request nonce: allow its one style block by hash.
+with open(os.path.join(app.static_folder, "offline.html"), encoding="utf-8") as _f:
+    _style = re.search(r"<style>(.*?)</style>", _f.read(), re.S).group(1)
+OFFLINE_STYLE = "'sha256-" + base64.b64encode(hashlib.sha256(_style.encode()).digest()).decode() + "'"
+
+
 @app.before_request
 def new_csp_nonce():
     g.csp_nonce = secrets.token_urlsafe(16)
@@ -241,7 +247,7 @@ def security_headers(resp):
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         f"script-src 'self' 'nonce-{getattr(g, 'csp_nonce', secrets.token_urlsafe(16))}'; "
-        "style-src 'self' https://fonts.googleapis.com; "
+        f"style-src 'self' {OFFLINE_STYLE} https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data:; "
         "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"

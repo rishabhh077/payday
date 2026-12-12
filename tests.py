@@ -266,6 +266,28 @@ def test_paid_invoice_is_not_sent():
     assert box.msgs == []
 
 
+def test_marked_paid_between_claim_and_send_sends_nothing():
+    """The window the review found: the claim has happened, the mail has not gone out yet."""
+    c = client("race1@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    _make_due(inv)
+    box, real_build, real_send = _Outbox(), payday.build_message, payday.smtp_send
+
+    def paid_mid_send(*args, **kwargs):
+        assert post(c, f"/invoices/{inv}/paid").status_code == 302  # lands between the claim and the SMTP call
+        return real_build(*args, **kwargs)
+
+    payday.build_message, payday.smtp_send = paid_mid_send, box
+    try:
+        assert payday.send_due_reminders() == (0, 0)
+    finally:
+        payday.build_message, payday.smtp_send = real_build, real_send
+    assert box.msgs == []  # nothing went out
+    r = _reminders(inv)["before_due"]
+    assert r["status"] == "cancelled" and "no longer open" in r["last_error"]
+    assert _attempts(inv) == []  # no attempt was made, so the send history stays empty
+
+
 # --- Phase 5: safety ---
 
 T0 = "2001-01-01T00:00:00+00:00"
@@ -467,6 +489,35 @@ def test_time_zone_change_moves_pending_reminders():
     # 10:00 in New York in June is 14:00 UTC.
     assert _reminders(inv)["before_due"]["scheduled_for"] == "2099-06-07T14:00:00+00:00"
     assert _reminders(inv)["after_due"]["scheduled_for"] == "2099-06-11T14:00:00+00:00"
+
+
+def test_failed_reminder_stays_failed_after_an_edit_or_a_time_zone_change():
+    c = client("race2@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    _make_due(inv)
+    assert _run(_Outbox(fail=True), T0) == (0, 1)
+    assert _run(_Outbox(fail=True), _at(1)) == (0, 1)
+    assert _run(_Outbox(fail=True), _at(2)) == (0, 1)  # three strikes: failed for good
+    assert _reminders(inv)["before_due"]["status"] == "failed"
+    # Moving the due date used to put it back in the queue with attempts=0.
+    assert post(c, f"/invoices/{inv}/edit", **{**GOOD, "client_name": "Rem", "due_date": "2099-06-20"}).status_code == 302
+    r = _reminders(inv)["before_due"]
+    assert r["status"] == "failed" and r["attempts"] == 3
+    # So did a time-zone change, which moves every reminder without the user editing anything.
+    assert post(c, "/settings", **{**SETTINGS, "time_zone": "America/New_York"}).status_code == 302
+    r = _reminders(inv)["before_due"]
+    assert r["status"] == "failed" and r["attempts"] == 3
+    assert _run(_Outbox(), _at(9)) == (0, 0)  # the scheduler never picks it up again either
+    assert _reminders(inv)["before_due"]["status"] == "failed"
+    # The user's own retry still works: "Send reminder now" sends a fresh manual reminder.
+    saved = _with_outbox(_Outbox())
+    try:
+        assert post(c, f"/invoices/{inv}/remind").status_code == 302
+    finally:
+        payday.smtp_send = saved
+    manual = rows("SELECT * FROM reminders WHERE invoice_id=? AND type='manual'", inv)
+    assert len(manual) == 1 and manual[0]["status"] == "sent"
+    assert _reminders(inv)["before_due"]["status"] == "failed"  # the old row keeps its history
 
 
 def test_manual_send_is_logged_and_leaves_scheduled_reminders_alone():

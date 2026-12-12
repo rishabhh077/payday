@@ -689,13 +689,16 @@ def schedule_for(due_date, kind, tz):
 
 
 def sync_reminders(db, invoice_id, due_date, tz):
-    """Make the reminder rows match the invoice's due date. Sent reminders are never touched."""
+    """Make the reminder rows match the invoice's due date. Sent reminders are never touched, and a reminder that
+    failed for good stays failed: only the user's own "Send reminder now" retries it."""
     ts = now()
     for kind in REMINDER_DAYS:
         want = schedule_for(due_date, kind, tz)
         row = db.execute("SELECT * FROM reminders WHERE invoice_id=? AND type=?", (invoice_id, kind)).fetchone()
         if row and (row["status"] == "sent" or row["last_error"] == IN_FLIGHT):
             continue  # sent, or may have been sent: never put it back in the queue
+        if row and row["status"] == "failed":
+            continue  # gave up after MAX_ATTEMPTS: only an explicit "Send reminder now" retries it, never a reschedule
         if row is None:
             if want:
                 db.execute("INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) VALUES (?,?,?,?)",
@@ -712,7 +715,8 @@ def sync_reminders(db, invoice_id, due_date, tz):
 
 
 def cancel_reminders(db, invoice_id):
-    """Stop all pending reminders, used when an invoice is paid or archived."""
+    """Stop all pending reminders, used when an invoice is paid or archived. A reminder already claimed by a
+    sending run is in-flight, not pending: send_due_reminders re-reads the invoice and cancels it there."""
     n = db.execute("UPDATE reminders SET status='cancelled' WHERE invoice_id=? AND status='pending'", (invoice_id,)).rowcount
     if n:
         log.info("reminders cancelled: invoice=%s count=%s", invoice_id, n)
@@ -915,6 +919,15 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                                         (inv["id"],)).fetchone()
                 msg = build_message(user, inv, kind, template_body(db, user["id"], kind), attachment)
                 to_addr = msg["To"]
+                # The claim only stops the other runs: the user can still mark this invoice paid or archived in the
+                # window up to here. Re-read it and drop the reminder rather than mail about a settled invoice.
+                fresh = db.execute("SELECT status FROM invoices WHERE id=?", (r["invoice_id"],)).fetchone()
+                if not fresh or fresh["status"] != "open":
+                    db.execute("UPDATE reminders SET status='cancelled', last_error=? WHERE id=?",
+                               ("Not sent: the invoice is no longer open.", r["id"]))
+                    db.commit()
+                    log.info("reminder skipped, invoice no longer open: invoice=%s type=%s", r["invoice_id"], r["type"])
+                    continue
                 smtp_send(msg)
             except Exception as e:  # noqa: BLE001 - any failure must be recorded, never crash the run
                 db.rollback()  # Postgres refuses further statements after a failed one; the claim is already committed

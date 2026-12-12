@@ -491,6 +491,87 @@ def test_time_zone_change_moves_pending_reminders():
     assert _reminders(inv)["after_due"]["scheduled_for"] == "2099-06-11T14:00:00+00:00"
 
 
+# --- Account data: export what is yours, delete what is yours ---
+
+def test_export_my_data_contains_only_that_users_rows():
+    import base64 as b64, json
+    a = client("exp-a@example.com")
+    post(a, "/settings", **{**SETTINGS, "name": "Ada", "before_due": "Ada's text {client_name}"})
+    inv_a = _post_invoice(a, "2099-06-10")
+    upload(a, f"/invoices/{inv_a}/edit", PDF, "ada.pdf", client_name="Ada Rao", due_date="2099-06-10")
+    _make_due(inv_a)
+    saved = _with_outbox(_Outbox())
+    try:
+        payday.send_due_reminders()  # creates a reminder and an attempt row
+    finally:
+        payday.smtp_send = saved
+    b = client("exp-b@example.com")
+    inv_b = _post_invoice(b, "2099-06-11")
+    post(b, "/settings", **{**SETTINGS, "name": "Bea"})
+    r = a.get("/settings/export")
+    assert r.status_code == 200 and r.headers["Content-Type"].startswith("application/json")
+    assert "payday-my-data" in r.headers["Content-Disposition"] and ".json" in r.headers["Content-Disposition"]
+    data = json.loads(r.get_data(as_text=True))
+    assert data["profile"]["email"] == "exp-a@example.com" and data["profile"]["name"] == "Ada"
+    assert "password_hash" not in data["profile"]  # never in the export
+    assert len(data["invoices"]) == 1 and data["invoices"][0]["id"] == inv_a
+    assert len(data["reminders"]) == 2  # before_due and after_due
+    assert len(data["reminder_attempts"]) >= 1
+    assert data["templates"][0]["type"] == "before_due" and "Ada's text" in data["templates"][0]["body"]
+    assert str(inv_a) in data["invoice_files"] and b64.b64decode(data["invoice_files"][str(inv_a)]["data"]) == PDF
+    assert str(inv_b) not in data["invoice_files"]
+    assert all(i["id"] != inv_b for i in data["invoices"])
+    assert "exp-b@example.com" not in json.dumps(data)  # no other account anywhere
+
+
+def test_export_and_delete_need_sign_in():
+    v = anon()
+    assert v.get("/settings/export").status_code == 302
+    assert v.get("/settings/delete").status_code == 302
+    assert post(v, "/settings/delete", confirm="DELETE").status_code == 302
+
+
+def test_delete_my_account_removes_every_row_and_file_for_that_user_only():
+    a = client("del-a@example.com")
+    post(a, "/settings", **{**SETTINGS, "name": "Delia"})
+    inv_a = _post_invoice(a, "2099-06-10")
+    upload(a, f"/invoices/{inv_a}/edit", PDF, "del.pdf")
+    _make_due(inv_a)
+    saved = _with_outbox(_Outbox())
+    try:
+        payday.send_due_reminders()
+    finally:
+        payday.smtp_send = saved
+    uid_a = rows("SELECT id FROM users WHERE email='del-a@example.com'")[0][0]
+    b = client("del-b@example.com")
+    inv_b = _post_invoice(b, "2099-06-11")
+    post(b, "/settings", **{**SETTINGS, "name": "Ben"})
+    # the wrong confirm word refuses and changes nothing
+    r = post(a, "/settings/delete", confirm="nope")
+    assert r.status_code == 400 and "Type DELETE" in r.get_data(as_text=True)
+    assert rows("SELECT 1 FROM users WHERE id=?", uid_a)  # still there
+    # the right word deletes everything for a and leaves b untouched
+    r = post(a, "/settings/delete", confirm="DELETE")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/login")
+    assert a.get("/dashboard").status_code == 302  # session cleared: signed out
+    assert not rows("SELECT 1 FROM users WHERE id=?", uid_a)
+    assert not rows("SELECT 1 FROM invoices WHERE user_id=?", uid_a)
+    assert not rows("SELECT 1 FROM reminders WHERE invoice_id=?", inv_a)
+    assert not rows("SELECT 1 FROM reminder_attempts WHERE reminder_id IN (SELECT id FROM reminders WHERE invoice_id=?)", inv_a)
+    assert not rows("SELECT 1 FROM templates WHERE user_id=?", uid_a)
+    assert not rows("SELECT 1 FROM invoice_files WHERE invoice_id=?", inv_a)
+    assert rows("SELECT 1 FROM users WHERE email='del-b@example.com'")  # b still exists
+    assert rows("SELECT 1 FROM invoices WHERE id=?", inv_b)  # ...and b's invoice
+
+
+def test_delete_accepts_the_email_instead_of_the_delete_word():
+    a = client("del-c@example.com")
+    inv = _post_invoice(a, "2099-06-10")
+    r = post(a, "/settings/delete", confirm="del-c@example.com")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/login")
+    assert not rows("SELECT 1 FROM invoices WHERE id=?", inv)
+
+
 def test_failed_reminder_stays_failed_after_an_edit_or_a_time_zone_change():
     c = client("race2@example.com")
     inv = _post_invoice(c, "2099-06-10")

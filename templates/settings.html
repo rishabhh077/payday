@@ -65,4 +65,13 @@
     <button class="cap bare line">Sign out everywhere else</button>
   </div>
 </form>
+
+<section class="sheet form" aria-labelledby="data-heading">
+  <h2 id="data-heading">Your data</h2>
+  <p class="hint">PayDay keeps your name, invoices, reminders, reminder history, reminder texts and any attached invoice files.</p>
+  <div class="actions">
+    <a class="cap line" href="{{ url_for('export_my_data') }}">Download my data {{ chip("arrow") }}</a>
+    <a class="cap bare line" href="{{ url_for('delete_my_account') }}">Delete my account {{ chip("arrow") }}</a>
+  </div>
+</section>
 {% endblock %}

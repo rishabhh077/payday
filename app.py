@@ -124,12 +124,71 @@ def pg_sql(sql):
     return sql.replace("%", "%%").replace("?", "%s")
 
 
+PG_POOL_SIZE = max(1, int(os.environ.get("PAYDAY_PG_POOL", "4")))
+_pg_idle, _pg_idle_lock = [], threading.Lock()
+_pg_pid, _pg_slots = os.getpid(), threading.BoundedSemaphore(PG_POOL_SIZE)
+
+
+def _pg_open():
+    # No prepared statements: they can fail through a pooled connection address such as Neon's.
+    return psycopg.connect(DATABASE_URL, row_factory=_pg_rows, prepare_threshold=None, connect_timeout=15)
+
+
+def _pg_checkout():
+    """An idle connection when one is healthy, otherwise a new one, never more than PAYDAY_PG_POOL per process."""
+    global _pg_pid, _pg_slots
+    if os.getpid() != _pg_pid:  # a worker forked after we parked a connection: never share a socket across processes
+        with _pg_idle_lock:
+            for conn in _pg_idle:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - a broken idle connection must not stop the checkout
+                    pass
+            _pg_idle.clear()
+        _pg_pid, _pg_slots = os.getpid(), threading.BoundedSemaphore(PG_POOL_SIZE)
+    with _pg_idle_lock:
+        while _pg_idle:
+            conn = _pg_idle.pop()
+            if not conn.closed and not conn.broken:
+                return conn
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    _pg_slots.acquire()
+    try:
+        return _pg_open()
+    except Exception:
+        _pg_slots.release()
+        raise
+
+
+def _pg_checkin(conn):
+    """Return a connection to the idle list, or close it. A slot stays taken until the socket really closes."""
+    try:
+        if conn.closed or conn.broken:
+            raise psycopg.OperationalError("connection is gone")
+        conn.rollback()  # never park a half-finished transaction
+    except Exception:  # noqa: BLE001 - any failure means this connection is not safe to reuse
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _pg_slots.release()
+        return
+    with _pg_idle_lock:
+        if len(_pg_idle) >= PG_POOL_SIZE:
+            conn.close()
+            _pg_slots.release()
+            return
+        _pg_idle.append(conn)
+
+
 class PostgresDB:
     """Just enough of sqlite3's connection API for PayDay's code to run unchanged on Postgres."""
 
     def __init__(self):
-        # No prepared statements: they can fail through a pooled connection address such as Neon's.
-        self.conn = psycopg.connect(DATABASE_URL, row_factory=_pg_rows, prepare_threshold=None, connect_timeout=15)
+        self.conn = _pg_checkout()
 
     def execute(self, sql, params=None):
         return self.conn.execute(sql) if params is None else self.conn.execute(pg_sql(sql), params)
@@ -141,7 +200,9 @@ class PostgresDB:
         self.conn.rollback()
 
     def close(self):
-        self.conn.close()
+        conn, self.conn = self.conn, None
+        if conn is not None:
+            _pg_checkin(conn)
 
 
 def connect():

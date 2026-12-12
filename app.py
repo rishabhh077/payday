@@ -218,13 +218,29 @@ app.jinja_env.globals["csrf_field"] = csrf_field
 app.jinja_env.globals["max_mb"] = MAX_MB
 
 
+@app.before_request
+def new_csp_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+
 @app.after_request
 def security_headers(resp):
     # No other site may frame PayDay (click tricks); forms only post back here.
-    resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
+    # default-src and script-src make an injected script useless: only our nonce runs.
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        f"script-src 'self' 'nonce-{getattr(g, 'csp_nonce', secrets.token_urlsafe(16))}'; "
+        "style-src 'self' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
+    )
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "same-origin"
+    # Signed-in pages must not come back from the browser cache after sign-out.
+    if request.endpoint not in ("static", "manifest", "service_worker"):
+        resp.headers["Cache-Control"] = "no-store"
     if os.environ.get("PAYDAY_HTTPS") == "1":
         resp.headers["Strict-Transport-Security"] = "max-age=31536000"
     return resp
@@ -331,6 +347,11 @@ def sign_in(user_id):
 CLOSED = "Sign-up is by invitation. Ask the person who runs this PayDay to add your email."
 
 
+def public_deployment():
+    """True when this instance is clearly reachable by strangers, so first-visitor bootstrap must be off."""
+    return bool(os.environ.get("PAYDAY_BASE_URL") or os.environ.get("PAYDAY_HTTPS") == "1")
+
+
 def may_sign_in(db, email):
     """True for an existing account, or for an email allowed to create one."""
     if db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
@@ -340,7 +361,9 @@ def may_sign_in(db, email):
     invited = signup_emails()
     if invited is not None:
         return email in invited
-    return db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    # Empty instance, no invite list: fine on a laptop, not on a public host,
+    # where whoever signs in first would own the instance.
+    return not public_deployment() and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
 
 
 def find_or_create_user(db, email, name=""):
@@ -1319,4 +1342,9 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         print("usage: app.py [send-reminders | backup FILE]", file=sys.stderr)
         sys.exit(2)
-    app.run(debug=True, port=int(os.environ.get("PORT", 5055)))
+    # The Werkzeug debugger is a remote code execution console: opt in only.
+    app.run(
+        host=os.environ.get("PAYDAY_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", 5055)),
+        debug=os.environ.get("PAYDAY_DEBUG") == "1",
+    )

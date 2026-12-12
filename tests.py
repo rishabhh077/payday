@@ -1489,6 +1489,16 @@ def test_offline_page_works_under_the_security_policy():
     assert not re.search(r"<script| on\w+=| style=", page)  # the policy would block all of these
 
 
+def test_static_files_are_tagged_by_content_not_date():
+    for url in ("/static/offline.html", "/static/style.css", "/sw.js", "/manifest.webmanifest"):
+        r = anon().get(url)
+        tag = hashlib.sha1(r.data).hexdigest()
+        assert r.headers["ETag"] == f'"{tag}"', url
+        assert anon().get(url, headers={"If-None-Match": f'"{tag}"'}).status_code == 304
+        assert anon().get(url, headers={"If-None-Match": 'W/"1540000000.0-1369-1"'}).status_code == 200
+    assert anon().get("/static/../app.py").status_code != 200
+
+
 def test_every_page_links_the_app_manifest_and_icons():
     for page in (anon().get("/login"), client("pwa@example.com").get("/dashboard")):
         html = page.get_data(as_text=True)

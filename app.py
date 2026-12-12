@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 import psycopg
 
-from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, send_from_directory, session, url_for
 from werkzeug.utils import secure_filename
 from markupsafe import Markup
 
@@ -266,15 +266,26 @@ def security_headers(resp):
 # --- installable app ----------------------------------------------------------
 # Served from the site root: a service worker only controls pages at or below its own address.
 
+def static_file(filename, **kw):
+    """Vercel dates every deployed file the same, so Flask's date-and-size ETag calls a same-size edit unchanged
+    and browsers keep the old copy. Tag by content instead."""
+    resp = send_from_directory(app.static_folder, filename, conditional=False, etag=False, **kw)
+    resp.direct_passthrough = False
+    resp.add_etag()
+    return resp.make_conditional(request)
+
+
+app.view_functions["static"] = static_file
+
+
 @app.get("/manifest.webmanifest")
 def manifest():
-    return send_file(os.path.join(app.static_folder, "manifest.webmanifest"), mimetype="application/manifest+json",
-                     max_age=3600)
+    return static_file("manifest.webmanifest", mimetype="application/manifest+json", max_age=3600)
 
 
 @app.get("/sw.js")
 def service_worker():
-    resp = send_file(os.path.join(app.static_folder, "sw.js"), mimetype="text/javascript")
+    resp = static_file("sw.js", mimetype="text/javascript")
     resp.headers["Cache-Control"] = "no-cache"  # browsers check for a new version on every visit
     return resp
 

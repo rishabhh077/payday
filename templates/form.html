@@ -19,8 +19,8 @@
 
 <form class="sheet form" method="post" enctype="multipart/form-data" novalidate>
   {{ csrf_field() }}
-  {{ field("client_name", "Client name", attrs='autocomplete="off" required') }}
-  {{ field("client_email", "Client email", type="email", attrs='autocomplete="off" required') }}
+  {{ field("client_name", "Client name", attrs='autocomplete="off" maxlength="120" required') }}
+  {{ field("client_email", "Client email", type="email", attrs='autocomplete="off" maxlength="254" required') }}
   <div class="pair">
     {{ field("amount", "Amount", attrs='inputmode="decimal" placeholder="12500.00" required') }}
     {{ field("currency", "Currency", attrs='maxlength="3" autocapitalize="characters" required') }}

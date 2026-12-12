@@ -29,7 +29,7 @@
   <dt>Invoice file</dt>
   <dd>
     {%- if attached %}<a href="{{ url_for('invoice_file', invoice_id=inv.id) }}" target="_blank" rel="noopener">{{ attached.filename }}</a> ({{ attached.size|filesize }}), sent with every reminder
-    <form method="post" action="{{ url_for('remove_invoice_file', invoice_id=inv.id) }}" class="inline">{{ csrf_field() }}<button class="linklike">Remove</button></form>
+    {%- if inv.status == "open" %}<form method="post" action="{{ url_for('remove_invoice_file', invoice_id=inv.id) }}" class="inline">{{ csrf_field() }}<button class="linklike">Remove</button></form>{% endif %}
     {%- else %}None{% if inv.status == "open" %}. <a href="{{ url_for('invoice_form', invoice_id=inv.id) }}">Attach one</a>{% endif %}{% endif -%}
   </dd>
 </dl>

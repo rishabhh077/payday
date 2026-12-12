@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 import psycopg
 
-from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, abort, flash, g, make_response, redirect, render_template, request, send_file, session, url_for
 from werkzeug.utils import secure_filename
 from markupsafe import Markup
 
@@ -1403,6 +1403,60 @@ def sign_out_everywhere():
     flash("Signed out on every other device.")
     session["next"] = url_for("settings")
     return sign_in(g.user["id"])  # this browser stays signed in
+
+
+@app.get("/settings/export")
+def export_my_data():
+    """One JSON file with only the signed-in user's rows: profile, invoices, reminders, send attempts,
+    reminder texts and attached invoice files. Attachments are base64 so it stays a single file."""
+    db, u = get_db(), g.user
+    uid = u["id"]
+    profile = {k: u[k] for k in ("id", "email", "name", "time_zone", "created_at")}
+    invoices = [dict(r) for r in db.execute("SELECT * FROM invoices WHERE user_id=? ORDER BY id", (uid,))]
+    inv_ids = [i["id"] for i in invoices]
+    reminders, attempts, files = [], [], {}
+    if inv_ids:
+        marks = ",".join("?" * len(inv_ids))
+        reminders = [dict(r) for r in db.execute(f"SELECT * FROM reminders WHERE invoice_id IN ({marks}) ORDER BY id", inv_ids)]
+        rem_ids = [r["id"] for r in reminders]
+        if rem_ids:
+            marks2 = ",".join("?" * len(rem_ids))
+            attempts = [dict(r) for r in db.execute(f"SELECT * FROM reminder_attempts WHERE reminder_id IN ({marks2}) ORDER BY id", rem_ids)]
+        for i in invoices:
+            f = db.execute("SELECT filename, mime, size, uploaded_at, data FROM invoice_files WHERE invoice_id=?", (i["id"],)).fetchone()
+            if f:
+                files[i["id"]] = {"filename": f["filename"], "mime": f["mime"], "size": f["size"],
+                                  "uploaded_at": f["uploaded_at"], "data": base64.b64encode(f["data"]).decode()}
+    templates = [dict(r) for r in db.execute("SELECT type, body FROM templates WHERE user_id=? ORDER BY type", (uid,))]
+    payload = {"exported_at": now(), "profile": profile, "invoices": invoices, "reminders": reminders,
+               "reminder_attempts": attempts, "templates": templates, "invoice_files": files}
+    resp = make_response(json.dumps(payload, indent=2))
+    resp.headers["Content-Type"] = "application/json; charset=utf-8"
+    resp.headers["Content-Disposition"] = f'attachment; filename="payday-my-data-{uid}.json"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/settings/delete", methods=["GET", "POST"])
+def delete_my_account():
+    """Confirm, then remove the signed-in user and every row that belongs to them. CSRF stays on."""
+    db, u = get_db(), g.user
+    if request.method == "POST":
+        confirm = (request.form.get("confirm") or "").strip()
+        if confirm != "DELETE" and confirm.lower() != u["email"].lower():
+            flash("Type DELETE (or your email address) to confirm you want to remove your account.")
+            return render_template("delete_confirm.html"), 400
+        uid = u["id"]
+        # templates and invoices reference users without ON DELETE CASCADE, so clear them first.
+        # Deleting an invoice cascades to its reminders, attempts and attached file.
+        db.execute("DELETE FROM templates WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM invoices WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE id=?", (uid,))
+        db.commit()
+        session.clear()
+        flash("Your account and all its data are gone.")
+        return redirect(url_for("login"))
+    return render_template("delete_confirm.html")
 
 
 BACKUP_TABLES = ("users", "invoices", "reminders", "reminder_attempts", "templates", "invoice_files")  # parents first

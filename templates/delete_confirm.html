@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% from "_ui.html" import chip, land %}
+{% block title %}Delete my account{% endblock %}
+
+{% block main %}
+{% call land("form") %}
+<h1>Delete my account</h1>
+<p class="lede">This removes your name, invoices, reminders, reminder history, reminder texts and attached invoice files. It cannot be undone.</p>
+{% endcall %}
+
+<form class="sheet form" method="post" novalidate>
+  {{ csrf_field() }}
+  <div class="field">
+    <label for="confirm">Confirm <span class="hint">type DELETE</span></label>
+    <input type="text" id="confirm" name="confirm" autocomplete="off">
+    <p class="hint">Type DELETE (or your email address) to confirm. Everything listed above goes with it, and this cannot be undone.</p>
+  </div>
+  <div class="actions">
+    <a class="cap line" href="{{ url_for('settings') }}">Keep my account {{ chip("back") }}</a>
+    <button class="cap">Delete my account {{ chip("arrow") }}</button>
+  </div>
+</form>
+{% endblock %}

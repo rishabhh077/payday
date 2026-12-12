@@ -69,15 +69,21 @@ else:
     app.secret_key = _secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("PAYDAY_HTTPS") == "1"  # set when served over https
-# An invoice PDF or photo; email adds about 37%, still well under providers' limits. Vercel refuses requests over 4.5 MB
-# before the app sees them, so there the limit leaves room for the rest of the form.
-MAX_MB = 3 if os.environ.get("VERCEL") else 10
+# An invoice PDF or photo, capped at 5 MB: a bigger blob fills Neon's small free storage and, after base64
+# expansion (about +37%), sits close to Brevo's message limit. Vercel refuses requests over 4.5 MB before the
+# app sees them, so there the limit stays smaller and leaves room for the rest of the form.
+MAX_MB = 3 if os.environ.get("VERCEL") else 5
 MAX_FILE = MAX_MB * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE + 1024 * 1024  # the file plus the rest of the form
 log = logging.getLogger("payday.reminders")
 log.setLevel(logging.INFO)
 if not log.handlers:
     log.addHandler(logging.StreamHandler())
+
+
+def scrub(text):
+    """A log line may keep the operational fact but not a person's address: anything email-shaped is masked."""
+    return re.sub(r"[\w.+-]+@[\w.-]+\.\w+", "***", str(text))
 
 
 # --- database ---------------------------------------------------------------
@@ -141,8 +147,13 @@ class PostgresDB:
 def connect():
     if POSTGRES:
         return PostgresDB()
+    # WAL lets readers carry on while a writer commits, and busy_timeout waits a moment instead of failing at once:
+    # two gunicorn workers plus the scheduler can otherwise meet as "database is locked". SQLite-only, Postgres
+    # has its own locking and does not take these.
     db = sqlite3.connect(app.config["DB"])
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("PRAGMA foreign_keys = ON")
     return db
 
@@ -276,6 +287,29 @@ def send_reminders_task():
 PUBLIC = {"login", "login_code", "signup", "oauth_start", "oauth_callback", "static", "health", "manifest", "service_worker", "send_reminders_task"}
 CODE_TTL, CODE_TRIES, CODE_REQUESTS_PER_HOUR = timedelta(minutes=10), 5, 5
 OPEN_SIGNUP_CODES_PER_HOUR = 60  # all emails together; keeps one stranger from using up the free email quota
+# One connection asking for codes for many known addresses could burn the daily email quota in minutes, so the
+# sign-in form also counts attempts per IP address. The per-email limit alone only slows a single mailbox down.
+LOGIN_IP_PER_HOUR = 10
+_ip_attempts = {}  # ip -> [timestamps of attempts in this process]; no schema change, per worker
+
+
+def ip_attempts_last_hour(ip, at=None):
+    """Codes asked for from this connection in the last hour. Stale entries everywhere are dropped as we go,
+    so a flood of addresses cannot grow the counter without bound."""
+    at = at or now()
+    cut = (datetime.fromisoformat(at) - timedelta(hours=1)).isoformat(timespec="seconds")
+    for key, stamps in list(_ip_attempts.items()):
+        fresh = [s for s in stamps if s > cut]
+        if fresh:
+            _ip_attempts[key] = fresh
+        else:
+            del _ip_attempts[key]
+    return _ip_attempts.get(ip, [])
+
+
+def note_ip_attempt(ip, at=None):
+    at = at or now()
+    _ip_attempts[ip] = ip_attempts_last_hour(ip, at) + [at]
 
 
 def signup_emails():
@@ -458,7 +492,7 @@ def oauth_callback(name):
     try:
         info = oauth_userinfo(name, request.args["code"], started["verifier"])
     except OAuthError as e:
-        log.warning("sign-in with %s failed: %s", name, e)
+        log.warning("sign-in with %s failed: %s", name, scrub(e))
         flash(f"Could not sign in with {label}. Please try again.")
         return redirect(url_for("login"))
     email = str(info.get("email") or "").strip().lower()
@@ -507,7 +541,12 @@ def login():
         email = request.form.get("email", "").strip().lower()
         db = get_db()
         hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
-        if not EMAIL.match(email):
+        ip = request.remote_addr or "unknown"
+        if len(ip_attempts_last_hour(ip)) >= LOGIN_IP_PER_HOUR:
+            # Always on, whatever PAYDAY_SIGNUP_OPEN says: the limit is on the connection, not on one mailbox.
+            error = (f"Too many sign-in codes asked for from this connection: {LOGIN_IP_PER_HOUR} an hour is the "
+                     "limit. Wait an hour, then try again.")
+        elif not EMAIL.match(email):
             error = "Enter an email address, like name@example.com."
         elif db.execute("SELECT COUNT(*) FROM login_codes WHERE email=? AND created_at > ?",
                         (email, hour_ago)).fetchone()[0] >= CODE_REQUESTS_PER_HOUR:
@@ -516,6 +555,7 @@ def login():
                                           (hour_ago,)).fetchone()[0] >= OPEN_SIGNUP_CODES_PER_HOUR:
             error = "PayDay is very busy right now. Try again in a few minutes."
         else:
+            note_ip_attempt(ip)
             db.execute("DELETE FROM login_codes WHERE created_at <= ?", (hour_ago,))  # keeps the table small
             # A request is recorded for every email, so the limit and the next page look the same whether or not
             # the email has an account. Only a person allowed in actually gets a code.
@@ -528,7 +568,7 @@ def login():
                 try:
                     send_code(email, code)
                 except SendError as e:
-                    log.error("sign-in code not sent: %s", e)
+                    log.error("sign-in code not sent: %s", scrub(e))
                     error = "PayDay could not send the email. Try again in a few minutes."
             if not error:
                 session["code_email"] = email
@@ -899,19 +939,21 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                 tries = r["attempts"] + 1  # the claim above already counted this attempt
                 if tries >= MAX_ATTEMPTS:
                     db.execute("UPDATE reminders SET status='failed', last_error=? WHERE id=?", (str(e)[:500], r["id"]))
-                    log.error("reminder failed for good: invoice=%s type=%s attempts=%s error=%s", r["invoice_id"], r["type"], tries, e)
+                    log.error("reminder failed for good: invoice=%s type=%s attempts=%s error=%s",
+                              r["invoice_id"], r["type"], tries, scrub(e))
                 else:
                     retry_at = (datetime.fromisoformat(t) + RETRY_DELAY).isoformat(timespec="seconds")
                     db.execute("UPDATE reminders SET status='pending', scheduled_for=?, last_error=? WHERE id=?",
                                (retry_at, str(e)[:500], r["id"]))
-                    log.warning("reminder failed, retrying at %s: invoice=%s type=%s attempt=%s error=%s", retry_at, r["invoice_id"], r["type"], tries, e)
+                    log.warning("reminder failed, retrying at %s: invoice=%s type=%s attempt=%s error=%s",
+                                retry_at, r["invoice_id"], r["type"], tries, scrub(e))
                 db.commit()
                 failed += 1
                 continue
             db.execute("UPDATE reminders SET status='sent', sent_at=?, last_error=NULL WHERE id=?", (t, r["id"]))
             log_attempt(db, r["id"], t, to_addr, None)
             db.commit()
-            log.info("reminder sent: invoice=%s type=%s to=%s", r["invoice_id"], r["type"], to_addr)
+            log.info("reminder sent: invoice=%s type=%s outcome=sent", r["invoice_id"], r["type"])
             sent += 1
     finally:
         if own:

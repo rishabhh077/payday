@@ -1,5 +1,7 @@
 -- PayDay data model (PRD section 8). Phase 1 uses invoices only;
 -- users, reminders and templates are created now and used from Phase 2 on.
+-- This file is version 1: the shape the app started with. Later table changes are numbered steps in MIGRATIONS
+-- (app.py) and are applied to an existing database at startup; add them there, not here, so an old file upgrades.
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,

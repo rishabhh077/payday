@@ -1,5 +1,7 @@
 -- PayDay's tables for Postgres (used when DATABASE_URL is set). Same tables and columns as schema.sql, which is
 -- the SQLite version; a test checks the two stay in step.
+-- This file is version 1: the shape the app started with. Later table changes are numbered steps in MIGRATIONS
+-- (app.py) and are applied to an existing database at startup; add them there, not here, so an old file upgrades.
 -- Dates and times stay TEXT in ISO form, exactly as in SQLite, so the code compares and parses them the same way.
 -- COLLATE "C" makes those comparisons byte by byte, whatever language setting the database has.
 

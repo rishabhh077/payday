@@ -171,12 +171,108 @@ def close_db(_exc):
         db.close()
 
 
+# --- schema versions ---------------------------------------------------------
+# schema.sql and schema_pg.sql are version 1: the shape PayDay has shipped since Phase 1. Any later change to the
+# tables is a numbered step in MIGRATIONS, applied once each at startup and recorded in schema_version, so an old
+# database is upgraded in place instead of being read with a shape it does not have. No migration library: two
+# engines, a handful of tables and one process starting at a time need a step list and a lock, not a framework.
+BASELINE_VERSION = 1
+MIGRATION_LOCK = 7340251  # one worker at a time: the same key init_db takes while it creates the tables
+
+
+def _is_postgres(db):
+    """Which SQL the connection speaks: not the POSTGRES setting, because a backup writes to SQLite even when the
+    app reads Postgres."""
+    return isinstance(db, PostgresDB)
+
+
+def adopt_ownerless_invoices(db):
+    """Phase 1 wrote invoices before accounts existed, so their user_id is NULL. Every list and every invoice page
+    now filters on user_id, which makes those invoices invisible. The least surprising repair: they belong to the one
+    account that exists, or, if there is none yet, to whoever creates the first one (the trigger installed below).
+    With two or more accounts we cannot tell whose they are, so they stay as they are and the log says so once."""
+    if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1:
+        db.execute("UPDATE invoices SET user_id=(SELECT MIN(id) FROM users) WHERE user_id IS NULL")
+    if _is_postgres(db):
+        # A trigger WHEN clause cannot hold a subquery on Postgres, so the count lives in the function.
+        db.execute("""CREATE OR REPLACE FUNCTION payday_adopt_ownerless_invoices() RETURNS trigger
+                      LANGUAGE plpgsql AS $$
+                      BEGIN
+                        IF (SELECT COUNT(*) FROM users) = 1 THEN
+                          UPDATE invoices SET user_id = NEW.id WHERE user_id IS NULL;
+                        END IF;
+                        RETURN NEW;
+                      END $$""")
+        db.execute("DROP TRIGGER IF EXISTS payday_adopt_ownerless_invoices ON users")
+        db.execute("CREATE TRIGGER payday_adopt_ownerless_invoices AFTER INSERT ON users FOR EACH ROW "
+                   "EXECUTE FUNCTION payday_adopt_ownerless_invoices()")
+    else:
+        db.execute("""CREATE TRIGGER IF NOT EXISTS payday_adopt_ownerless_invoices AFTER INSERT ON users
+                      WHEN (SELECT COUNT(*) FROM users) = 1
+                      BEGIN UPDATE invoices SET user_id = NEW.id WHERE user_id IS NULL; END""")
+    left = db.execute("SELECT COUNT(*) FROM invoices WHERE user_id IS NULL").fetchone()[0]
+    if left:
+        log.info("payday: %s invoice(s) from before accounts have no owner; the first account to sign in gets them.",
+                 left)
+
+
+MIGRATIONS = (
+    (2, "invoices from before accounts go to the first account", adopt_ownerless_invoices),
+)
+
+
+def migrate(db):
+    """Apply every migration this database has not had yet, in one transaction, and record each one.
+
+    Safe to run whenever: a database built by schema.sql is already version 1, so it only gets the steps after it,
+    and a database at the current version does nothing. Two workers starting together take the lock in turn."""
+    if _is_postgres(db):
+        db.execute(f"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})")  # held until commit
+        try:
+            _apply_migrations(db)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return
+    saved = db.isolation_level
+    db.isolation_level = None  # take charge of transactions: a failed step must roll back its DDL on SQLite too
+    try:
+        if db.in_transaction:
+            db.execute("COMMIT")  # executescript just before, in init_db; be explicit rather than assume
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _apply_migrations(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.isolation_level = saved
+
+
+def _apply_migrations(db):
+    db.execute("CREATE TABLE IF NOT EXISTS schema_version ("
+               "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
+    applied = {r[0] for r in db.execute("SELECT version FROM schema_version").fetchall()}
+    if not applied:
+        # A database from an older PayDay, or one just built by schema.sql, is already the baseline shape.
+        db.execute("INSERT INTO schema_version (version, name, applied_at) VALUES (?,?,?)",
+                   (BASELINE_VERSION, "baseline schema", now()))
+        applied.add(BASELINE_VERSION)
+    for version, name, step in MIGRATIONS:
+        if version in applied:
+            continue
+        step(db)
+        db.execute("INSERT INTO schema_version (version, name, applied_at) VALUES (?,?,?)", (version, name, now()))
+
+
 def init_db():
     db = connect()
     try:
         if POSTGRES:
             # The web server and the reminder job can start at the same moment; only one creates the tables.
-            db.execute("SELECT pg_advisory_xact_lock(7340251)")
+            db.execute(f"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})")
             with open(os.path.join(app.root_path, "schema_pg.sql")) as f:
                 db.execute(f.read())
             db.commit()
@@ -186,6 +282,7 @@ def init_db():
                 db.execute("DROP TABLE login_codes")  # short-lived codes; recreated below with an id column
             with open(os.path.join(app.root_path, "schema.sql")) as f:
                 db.executescript(f.read())
+        migrate(db)  # tables exist; now bring an old file up to the current version
     finally:
         db.close()
 
@@ -1350,6 +1447,7 @@ def export_postgres(out):
                 cols = rows[0].keys()
                 out.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                                 [tuple(r) for r in rows])
+    migrate(out)  # schema.sql is the baseline: a backup is a database the app can open as it is
     out.commit()
 
 

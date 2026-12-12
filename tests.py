@@ -1611,6 +1611,217 @@ def test_dashboard_warns_when_reminders_are_late():
     db.close()
 
 
+# --- schema versions (migrations) ---
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_legacy_count = [0]
+
+
+def old_database(users=0, ownerless=0):
+    """A database as an older PayDay left it: schema.sql's tables, no schema_version, and `ownerless` invoices from
+    Phase 1, written before accounts existed (user_id NULL). The app is pointed at it. Returns a function that puts
+    the app back on its own database and removes the copy. On Postgres the copy is a database of its own on the test
+    server, so the shared one keeps its data and its schema_version."""
+    import sqlite3
+    _legacy_count[0] += 1
+    if payday.POSTGRES:
+        url = payday.DATABASE_URL
+        head, _, query = url.partition("?")
+        name = f"payday_legacy_{os.getpid()}_{_legacy_count[0]}"
+        with payday.psycopg.connect(url, autocommit=True) as admin:
+            admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+            admin.execute(f"CREATE DATABASE {name}")
+        payday.DATABASE_URL = f"{head.rsplit('/', 1)[0]}/{name}" + (f"?{query}" if query else "")
+        db = payday.connect()
+        db.execute(open(os.path.join(HERE, "schema_pg.sql")).read())
+
+        def undo():
+            db.close()
+            payday.DATABASE_URL = url
+            with payday.psycopg.connect(url, autocommit=True) as admin:
+                admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    else:
+        saved = payday.app.config["DB"]
+        path = os.path.join(tempfile.mkdtemp(), "legacy.db")
+        payday.app.config["DB"] = path
+        db = sqlite3.connect(path)
+        db.executescript(open(os.path.join(HERE, "schema.sql")).read())
+
+        def undo():
+            db.close()
+            payday.app.config["DB"] = saved
+    for i in range(users):
+        db.execute("INSERT INTO users (email, password_hash, created_at) VALUES (?,?,?)",
+                   (f"old{i}@example.com", "not-a-real-hash", "2026-01-01T00:00:00+00:00"))
+    for i in range(ownerless):
+        db.execute("INSERT INTO invoices (user_id, client_name, client_email, amount, currency, description, due_date,"
+                   " status, created_at, updated_at) VALUES (NULL,?,?,?,?,?,?,?,?,?)",
+                   (f"Client {i}", f"client{i}@example.com", 1000, "INR", "", "2026-01-01", "open",
+                    "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
+    db.commit()
+    try:
+        rows("SELECT 1 FROM schema_version")
+    except payday.DB_ERRORS:
+        pass  # no such table: exactly the shape this upgrade has to handle
+    else:
+        assert False, "the copy should start without schema_version"
+    return undo
+
+
+def triggers_named(name):
+    if payday.POSTGRES:
+        return rows("SELECT COUNT(*) FROM pg_trigger WHERE tgname=?", name)[0][0]
+    return rows("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name=?", name)[0][0]
+
+
+def columns_of(table):
+    if payday.POSTGRES:
+        return [r[0] for r in rows("SELECT column_name FROM information_schema.columns "
+                                   "WHERE table_name=? AND table_schema='public'", table)]
+    return [r[1] for r in rows(f"PRAGMA table_info({table})")]
+
+
+def test_a_fresh_database_records_the_schema_version():
+    saved = fresh_db("versions.db")
+    try:
+        got = [tuple(r) for r in rows("SELECT version, name FROM schema_version ORDER BY version")]
+        assert got == [(1, "baseline schema")] + [(v, n) for v, n, _ in payday.MIGRATIONS], got
+        assert got[-1][0] == max(v for v, _, _ in payday.MIGRATIONS)  # the newest step is the last one applied
+    finally:
+        payday.app.config["DB"] = saved
+
+
+def test_the_migration_step_can_run_twice_without_changing_anything():
+    saved = fresh_db("twice.db")
+    try:
+        before = [tuple(r) for r in rows("SELECT version, name, applied_at FROM schema_version ORDER BY version")]
+        for _ in range(2):
+            db = payday.connect()
+            try:
+                payday.migrate(db)  # what a second worker starting, or a second deploy, does
+            finally:
+                db.close()
+        after = [tuple(r) for r in rows("SELECT version, name, applied_at FROM schema_version ORDER BY version")]
+        assert after == before  # not applied again, and the record of when is untouched
+        assert triggers_named("payday_adopt_ownerless_invoices") == 1  # installed once, not once per start
+    finally:
+        payday.app.config["DB"] = saved
+
+
+def test_an_old_database_with_one_account_keeps_its_invoices():
+    undo = old_database(users=1, ownerless=2)
+    try:
+        payday.init_db()  # the upgrade: same database, current code
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id IS NULL")[0][0] == 0
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id=(SELECT MIN(id) FROM users)")[0][0] == 2
+        assert [r[0] for r in rows("SELECT version FROM schema_version ORDER BY version")] == \
+               [1] + [v for v, _, _ in payday.MIGRATIONS]
+    finally:
+        undo()
+
+
+def test_invoices_from_before_accounts_go_to_the_first_account():
+    undo = old_database(users=0, ownerless=2)  # Phase 1 data, nobody has signed in yet
+    try:
+        payday.init_db()
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id IS NULL")[0][0] == 2  # nobody to give them to yet
+        db = payday.connect()
+        try:
+            db.execute("INSERT INTO users (email, password_hash, created_at) VALUES ('first@example.com', ?, ?)",
+                       ("not-a-real-hash", payday.now()))
+            db.commit()
+        finally:
+            db.close()
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id IS NULL")[0][0] == 0  # first sign-in, not a restart
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id=(SELECT id FROM users)")[0][0] == 2
+        db = payday.connect()
+        try:  # a second account gets nothing: the rule is "when exactly one"
+            db.execute("INSERT INTO users (email, password_hash, created_at) VALUES ('second@example.com', ?, ?)",
+                       ("not-a-real-hash", payday.now()))
+            db.commit()
+        finally:
+            db.close()
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id=(SELECT MIN(id) FROM users)")[0][0] == 2
+    finally:
+        undo()
+
+
+def test_ownerless_invoices_wait_when_two_accounts_could_own_them():
+    undo = old_database(users=2, ownerless=1)
+    try:
+        payday.init_db()
+        # Guessing here would hand one client's invoice to the wrong person, so they stay unowned and visible only
+        # to someone who can look in the database. The migration says so in the log.
+        assert rows("SELECT COUNT(*) FROM invoices WHERE user_id IS NULL")[0][0] == 1
+    finally:
+        undo()
+
+
+def test_a_failed_migration_changes_nothing():
+    saved = fresh_db("rollback.db")
+    real = payday.MIGRATIONS
+
+    def half_done(db):
+        db.execute("ALTER TABLE invoices ADD COLUMN note TEXT")
+        raise RuntimeError("the rest of the step did not happen")
+
+    payday.MIGRATIONS = real + ((99, "half done", half_done),)
+    try:
+        db = payday.connect()
+        try:
+            payday.migrate(db)
+            assert False, "a failing step must raise, not be recorded as done"
+        except RuntimeError:
+            pass
+        finally:
+            db.close()
+    finally:
+        payday.MIGRATIONS = real
+    try:
+        assert 99 not in [r[0] for r in rows("SELECT version FROM schema_version")]
+        assert "note" not in columns_of("invoices")  # the ALTER went back with the failed step
+    finally:
+        payday.app.config["DB"] = saved
+
+
+def test_a_postgres_export_is_a_current_database():
+    """export_postgres builds the SQLite file from schema.sql, which is version 1, so it must then apply the
+    migrations; otherwise the backup opens with an old shape. Postgres itself is not needed: the source is a stand-in
+    that answers the same three calls, which is enough to check the file that comes out."""
+    import sqlite3
+
+    class Source:
+        class conn:  # export_postgres sets these two on the connection before reading
+            isolation_level = None
+            read_only = False
+
+        columns = {"users": ["id", "email", "password_hash", "name", "time_zone", "created_at"]}
+        values = {"users": [(1, "owner@example.com", "not-a-real-hash", "", "Asia/Kolkata", "2026-01-01T00:00:00+00:00")]}
+
+        def execute(self, sql):
+            table = sql.split("FROM ")[1].split()[0]
+            index = {c: i for i, c in enumerate(self.columns.get(table, []))}
+            found = [payday.Row(index, r) for r in self.values.get(table, [])]
+            return type("Result", (), {"fetchall": lambda _self: found})()
+
+        def close(self):
+            pass
+
+    real_connect = payday.connect
+    payday.connect = Source
+    out = sqlite3.connect(os.path.join(tempfile.mkdtemp(), "from-postgres.db"))
+    try:
+        payday.export_postgres(out)
+    finally:
+        payday.connect = real_connect
+    try:
+        assert [r[0] for r in out.execute("SELECT version FROM schema_version ORDER BY version")] == \
+               [1] + [v for v, _, _ in payday.MIGRATIONS]
+        assert out.execute("SELECT email FROM users").fetchall() == [("owner@example.com",)]  # the rows came across
+    finally:
+        out.close()
+
+
 def test_postgres_web_server_refuses_to_start_without_a_secret_key():
     import subprocess
     import sys

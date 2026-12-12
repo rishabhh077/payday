@@ -778,6 +778,34 @@ def test_nothing_is_logged_for_a_skipped_or_cancelled_reminder():
     assert "Send history" not in c.get(f"/invoices/{inv}").get_data(as_text=True)
 
 
+def test_application_logs_keep_the_facts_and_leave_out_the_people():
+    import logging
+
+    class _Lines(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+    c = client("log5@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    _make_due(inv)
+    cap = _Lines()
+    payday.log.addHandler(cap)
+    try:
+        assert _run(_Outbox(), T0) == (1, 0)
+    finally:
+        payday.log.removeHandler(cap)
+    joined = "\n".join(cap.lines)
+    assert f"invoice={inv}" in joined and "outcome=sent" in joined  # the operational fact stays
+    assert "kavya@example.com" not in joined and "log5@example.com" not in joined and "@" not in joined
+    # An SMTP error may quote the address back; the same masking applies to those lines.
+    assert payday.scrub("550 5.1.1 <kavya@example.com> rejected") == "550 5.1.1 <***> rejected"
+    assert payday.scrub("boom") == "boom"
+
+
 def test_history_goes_away_with_the_invoice():
     c = client("log4@example.com")
     inv = _post_invoice(c, "2099-06-10")
@@ -882,6 +910,17 @@ def test_secret_key_lives_next_to_the_database():
     path = payday.app.config["DB"] + ".key"
     assert os.path.exists(path) and len(open(path).read()) == 64
     assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+
+
+@sqlite_only
+def test_sqlite_uses_wal_and_waits_for_a_lock_before_saying_it_is_locked():
+    db = payday.connect()
+    try:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"  # readers keep reading while a writer commits
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] >= 1000  # wait a moment, then fail with a clear error
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1  # the pragma we already relied on still runs
+    finally:
+        db.close()
 
 
 def test_cli_commands_do_not_start_the_scheduler():
@@ -991,10 +1030,17 @@ def test_every_reminder_tells_the_client_how_to_opt_out():
 
 def ask_code(c, email):
     """Ask for a sign-in code; returns (response, [(email, code) actually emailed])."""
+    payday._ip_attempts.clear()  # the per-IP limit gets its own check; these are about one mailbox
+    return _ask(c, email)
+
+
+def _ask(c, email, ip=None):
+    """POST /login with send_code stubbed out, so no check can send a real email. ip pretends another connection."""
     sent, saved = [], payday.send_code
     payday.send_code = lambda to, code: sent.append((to, code))
     try:
-        return post(c, "/login", email=email), sent
+        env = {"environ_overrides": {"REMOTE_ADDR": ip}} if ip else {}
+        return c.post("/login", data={"email": email, "_csrf": "t"}, **env), sent
     finally:
         payday.send_code = saved
 
@@ -1061,6 +1107,29 @@ def test_no_code_is_sent_to_strangers_but_the_page_looks_the_same():
     assert rows("SELECT code_hash FROM login_codes WHERE email='stranger@example.com'")[0][0] is None
     r, sent = ask_code(anon(), "not-an-email")
     assert r.status_code == 400 and "Enter an email address" in r.get_data(as_text=True) and sent == []
+
+
+def test_sign_in_codes_are_capped_per_connection_as_well_as_per_email():
+    payday._ip_attempts.clear()
+    try:
+        for i in range(payday.LOGIN_IP_PER_HOUR):  # known address or not, one connection only gets so many
+            r, sent = _ask(anon(), f"ip{i}@example.com")
+            assert r.status_code == 302 and sent == [], i  # strangers get the same page, and no email
+        r, sent = _ask(anon(), "ip-too-many@example.com")
+        assert r.status_code == 400 and sent == []
+        assert f"{payday.LOGIN_IP_PER_HOUR} an hour" in r.get_data(as_text=True)  # the limit is written in the error
+        r, sent = _ask(anon(), "ip-elsewhere@example.com", ip="203.0.113.7")  # another connection has its own
+        assert r.status_code == 302 and sent == []
+        # The per-email limit still stands next to it: 5 codes for one mailbox, from a connection under its own cap.
+        client("ipmail@example.com")
+        payday._ip_attempts.clear()
+        for _ in range(payday.CODE_REQUESTS_PER_HOUR):
+            r, sent = _ask(anon(), "ipmail@example.com")
+            assert len(sent) == 1
+        r, sent = _ask(anon(), "ipmail@example.com")
+        assert r.status_code == 400 and sent == [] and "this email" in r.get_data(as_text=True)
+    finally:
+        payday._ip_attempts.clear()
 
 
 def test_five_code_requests_an_hour_per_email_known_or_not():
@@ -1325,13 +1394,15 @@ def test_only_real_pdf_png_or_jpg_files_are_accepted():
     assert stored_file(inv)["mime"] == "image/png" and stored_file(inv)["filename"] == "photo.png"  # type from the bytes
 
 
-def test_files_over_10_mb_are_refused_kindly():
+def test_files_over_5_mb_are_refused_kindly():
     c = client("file4@example.com")
-    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (11 * 1024 * 1024), "huge.pdf")
+    assert payday.MAX_MB == 5  # small enough for Neon and for Brevo after base64 expands it
+    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (6 * 1024 * 1024), "huge.pdf")
     assert r.status_code == 302 and "/invoices/new" in r.headers["Location"]
-    assert "bigger than 10 MB" in c.get(r.headers["Location"]).get_data(as_text=True)
-    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (10 * 1024 * 1024), "just-over.pdf")
-    assert r.status_code == 400 and "bigger than 10 MB" in r.get_data(as_text=True)
+    assert "bigger than 5 MB" in c.get(r.headers["Location"]).get_data(as_text=True)
+    r = upload(c, "/invoices/new", b"%PDF-" + b"0" * (5 * 1024 * 1024), "just-over.pdf")
+    assert r.status_code == 400 and "bigger than 5 MB" in r.get_data(as_text=True)
+    assert "up to 5 MB" in c.get("/invoices/new").get_data(as_text=True)  # the form says the same thing
 
 
 def test_a_form_mistake_asks_for_the_file_again():

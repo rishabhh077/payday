@@ -1,7 +1,7 @@
 // PayDay's service worker: makes PayDay installable and shows a friendly page when there is no internet.
 // It never stores invoices or any signed-in page, so nothing private stays on a shared phone or computer.
 const OFFLINE = "/static/offline.html";
-const CACHE = "payday-offline-v1";
+const CACHE = "payday-offline-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.add(OFFLINE)).then(() => self.skipWaiting()));

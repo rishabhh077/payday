@@ -1,4 +1,6 @@
 """PayDay's checks. Run: python tests.py (SQLite). With TEST_DATABASE_URL set, the same checks run against that Postgres."""
+import base64
+import hashlib
 import os
 import re
 import tempfile
@@ -1476,6 +1478,15 @@ def test_service_worker_is_served_from_the_root_and_never_caches_private_pages()
     assert 'mode !== "navigate"' in js and "offline.html" in js and "cache.put" not in js  # only the offline page is stored
     assert 'event.request.method !== "GET"' in js  # form posts are left to the browser
     assert anon().get("/static/offline.html").status_code == 200
+
+
+def test_offline_page_works_under_the_security_policy():
+    r = anon().get("/static/offline.html")
+    page = r.get_data(as_text=True)
+    style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+    digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+    assert f"'sha256-{digest}'" in r.headers["Content-Security-Policy"]
+    assert not re.search(r"<script| on\w+=| style=", page)  # the policy would block all of these
 
 
 def test_every_page_links_the_app_manifest_and_icons():

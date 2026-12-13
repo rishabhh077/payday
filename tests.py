@@ -14,6 +14,7 @@ if os.environ.get("TEST_DATABASE_URL"):
     os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
     os.environ.setdefault("SECRET_KEY", "tests-only-not-a-secret")
 os.environ["PAYDAY_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
+os.environ["PAYDAY_LOCAL_LOGIN"] = "1"  # the desktop app sets this; the route is tested below, and its absence in a subprocess
 import app as payday  # noqa: E402
 
 def sqlite_only(fn):
@@ -1517,7 +1518,7 @@ def test_server_settings_template_covers_every_setting_the_app_reads():
     template = open(os.path.join(here, "deploy", ".env.example")).read()
     listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
     not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
-                       "SMTP_SECURITY", "DATABASE_URL", "VERCEL", "CRON_SECRET"}  # the last two are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
+                       "SMTP_SECURITY", "DATABASE_URL", "VERCEL", "CRON_SECRET", "PAYDAY_LOCAL_LOGIN"}  # PAYDAY_LOCAL_LOGIN is the desktop app only and must never be set on a server; the VERCEL and CRON_SECRET entries are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
     assert used - not_for_servers - listed == set(), used - not_for_servers - listed
     gitignore = open(os.path.join(here, ".gitignore")).read()
     assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed
@@ -1674,6 +1675,90 @@ def test_first_visitor_cannot_claim_a_public_instance():
         os.environ.pop("PAYDAY_BASE_URL", None)
         payday.app.config["DB"] = saved
     assert payday.public_deployment() is False  # a laptop still lets the first person in
+
+
+# --- Desktop app: no sign-in for the local owner ---
+
+def test_local_login_is_not_a_route_unless_enabled():
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "PAYDAY_LOCAL_LOGIN"}
+    env["PAYDAY_DB"] = os.path.join(tempfile.mkdtemp(), "server.db")
+    code = ("import app; c = app.app.test_client(); "
+            "print(c.get('/local-login?token=x').status_code, [r.rule for r in app.app.url_map.iter_rules() if 'local' in r.rule])")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.strip().endswith("404 []"), (r.stdout, r.stderr)
+
+
+def test_local_login_token_signs_in_once():
+    c = payday.app.test_client()
+    token = payday.new_local_token()
+    r = c.get(f"/local-login?token={token}")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/dashboard")
+    assert c.get("/dashboard").status_code == 200  # signed in
+    assert payday.app.test_client().get(f"/local-login?token={token}").status_code == 403  # used up
+
+
+def test_local_login_refuses_wrong_and_expired_tokens():
+    c = payday.app.test_client()
+    for bad in ("", "nope", payday.new_local_token() + "x"):
+        assert c.get(f"/local-login?token={bad}").status_code == 403
+    assert c.get("/local-login").status_code == 403
+    token = payday.new_local_token()
+    saved = payday.monotonic
+    payday.monotonic = lambda: saved() + payday.LOCAL_LOGIN_TTL + 1
+    try:
+        assert c.get(f"/local-login?token={token}").status_code == 403
+    finally:
+        payday.monotonic = saved
+    assert c.get("/dashboard").status_code == 302  # still signed out
+
+
+def test_local_login_creates_the_owner_only_once():
+    import subprocess
+    import sys
+    env = {**{k: v for k, v in os.environ.items() if k != "DATABASE_URL"},  # in the postgres job it would share users
+           "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "first-launch.db"),  # an empty database
+           "PAYDAY_SIGNUP_EMAILS": "someone@example.com"}  # a stray shell setting must not break the owner
+    code = ("import app\n"
+            "db = app.connect(); app.ensure_local_owner(db)\n"
+            "for _ in range(2):\n"
+            "    print(app.app.test_client().get(f'/local-login?token={app.new_local_token()}').status_code)\n"
+            "print([r['email'] for r in db.execute('SELECT email FROM users')])\n"
+            "del app.os.environ['PAYDAY_SIGNUP_EMAILS']; print(app.may_sign_in(db, 'stranger@example.com'))")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.splitlines() == ["302", "302", "['owner@payday.local']", "False"], (r.stdout, r.stderr)
+
+
+def test_desktop_launcher_leaves_the_sender_off():
+    import subprocess
+    import sys
+    home = tempfile.mkdtemp()
+    env = {**os.environ, "HOME": home, "PAYDAY_SCHEDULER": "1"}  # even if a shell had it on
+    code = ("import desktop, os, sys; desktop.setup(); "
+            "print(os.environ.get('PAYDAY_SCHEDULER'), file=sys.__stdout__)")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.stdout.strip() == "None", (r.stdout, r.stderr)
+
+
+def test_dashboard_explains_late_reminders_on_the_desktop():
+    c = client("late@example.com")
+    post(c, "/invoices/new", **{**GOOD, "due_date": "2099-06-10"})
+    inv = rows("SELECT MAX(id) FROM invoices")[0][0]
+    db = payday.connect()
+    db.execute("UPDATE reminders SET scheduled_for='2000-01-01T00:00:00+00:00' WHERE invoice_id=?", (inv,))
+    db.commit()
+    db.close()
+    assert "reminder sender may have stopped" in c.get("/dashboard").get_data(as_text=True)
+    payday.app.config["SENDING_OFF"] = True
+    try:
+        page = c.get("/dashboard").get_data(as_text=True)
+    finally:
+        del payday.app.config["SENDING_OFF"]
+    assert "does not send email yet" in page and "may have stopped" not in page
 
 
 if __name__ == "__main__":

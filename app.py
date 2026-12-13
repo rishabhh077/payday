@@ -190,7 +190,7 @@ def init_db():
         else:
             cols = [r[1] for r in db.execute("PRAGMA table_info(login_codes)")]
             if cols and ("id" not in cols or "ip_hash" not in cols):
-                db.execute("DROP TABLE login_codes")  # short-lived codes; recreated below with the new columns
+                db.execute("DROP TABLE IF EXISTS login_codes")  # short-lived codes; recreated below with the new columns
             with open(os.path.join(app.root_path, "schema.sql")) as f:
                 db.executescript(f.read())
     finally:

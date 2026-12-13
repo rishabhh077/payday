@@ -13,9 +13,7 @@
 {% endif %}
 {% endcall %}
 
-{% if late and config.SENDING_OFF %}
-<p class="flash warn" role="alert">{{ late }} reminder{{ "s are" if late != 1 else " is" }} due. This version of PayDay does not send email yet, so follow these up yourself.</p>
-{% elif late %}
+{% if late %}
 <p class="flash warn" role="alert">{{ late }} reminder{{ "s are" if late != 1 else " is" }} more than an hour late. The reminder sender may have stopped: check that it is running.</p>
 {% endif %}
 

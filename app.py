@@ -20,7 +20,7 @@ import urllib.request
 from contextlib import closing
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
-from time import monotonic, sleep
+from time import sleep
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, available_timezones
@@ -378,6 +378,8 @@ def sign_in(user_id):
     target = session.get("next")
     session.clear()  # new session on every sign-in, with a fresh CSRF token
     session["uid"] = user_id
+    # The Mac app (mac/PayDay.swift) forgets a session cookie when it quits, so it alone gets a dated one (31 days).
+    session.permanent = "PayDayApp" in request.headers.get("User-Agent", "")
     session["pw"] = session_fingerprint(get_db().execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0])
     return redirect(safe_next(target))
 
@@ -423,56 +425,6 @@ def find_or_create_user(db, email, name=""):
         return None
     db.commit()
     return user_id
-
-
-# --- desktop app: no sign-in for the local owner -------------------------------
-# desktop.py sets PAYDAY_LOCAL_LOGIN=1 before importing this file. On a server it is never set, so /local-login is
-# not even a route there. The menu bar app mints a one-use token for each "Open PayDay" click; whoever holds the
-# token for 60 seconds becomes the single owner. Nothing else about sign-in changes.
-LOCAL_LOGIN_TTL = 60
-OWNER_EMAIL = "owner@payday.local"  # a placeholder; the owner can change it later
-_local_tokens, _local_lock = {}, threading.Lock()
-
-
-def new_local_token():
-    token = secrets.token_urlsafe(32)
-    with _local_lock:
-        now_ = monotonic()
-        for t in [t for t, until in _local_tokens.items() if until < now_]:
-            del _local_tokens[t]
-        _local_tokens[token] = now_ + LOCAL_LOGIN_TTL
-    return token
-
-
-def ensure_local_owner(db):
-    """The single owner's id, made if the database has no account yet. desktop.py calls this before it starts serving,
-    so nobody else reaching the port can create the first account (and be mistaken for the owner)."""
-    row = db.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()
-    if row:
-        return row["id"]
-    owner = db.execute("INSERT INTO users (email, password_hash, name, created_at) VALUES (?,?,?,?) RETURNING id",
-                       (OWNER_EMAIL, secrets.token_hex(32), "", now())).fetchone()[0]
-    db.commit()
-    return owner
-
-
-def take_local_token(token):
-    """True once for a token that is still fresh; it is used up either way."""
-    with _local_lock:
-        found = next((t for t in _local_tokens if secrets.compare_digest(t.encode(), token.encode())), None)
-        until = _local_tokens.pop(found, 0) if found else 0
-    return monotonic() <= until
-
-
-if os.environ.get("PAYDAY_LOCAL_LOGIN") == "1":
-    PUBLIC.add("local_login")
-
-    @app.get("/local-login")
-    def local_login():
-        if not take_local_token(request.args.get("token", "")):
-            abort(403)
-        sign_in(ensure_local_owner(get_db()))
-        return redirect(url_for("dashboard"))
 
 
 @app.route("/signup")
@@ -1296,10 +1248,6 @@ def remind(invoice_id):
     inv = get_invoice(invoice_id)
     if inv["status"] != "open":
         abort(400)
-    if app.config.get("SENDING_OFF"):
-        # Refused before anything is stored: a queued manual reminder would go out once sending is turned on.
-        flash("This version of PayDay does not send email yet.")
-        return redirect(url_for("invoice", invoice_id=invoice_id))
     db, t = get_db(), now()
     hour_ago = (datetime.now(timezone.utc) - MANUAL_GAP).isoformat(timespec="seconds")
     if POSTGRES:

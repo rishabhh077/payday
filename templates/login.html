@@ -5,14 +5,9 @@
 {% block main %}
 {% call land("form") %}
 <h1>Sign in</h1>
-{% if not config.DESKTOP %}<p class="lede">No password needed. Use the email account you already have.</p>{% endif %}
+<p class="lede">No password needed. Use the email account you already have.</p>
 {% endcall %}
 
-{% if config.DESKTOP %}
-<div class="sheet form">
-  <p>Click PayDay in the menu bar, then Open PayDay.</p>
-</div>
-{% else %}
 <div class="sheet form">
   {% if error %}<p class="error form-error" role="alert">{{ error }}</p>{% endif %}
   {% if providers %}
@@ -36,5 +31,4 @@
     <p class="hint">We send a 6-digit code to that address. It works with any email provider. New here? The same step creates your account, if this PayDay is open to you.</p>
   </form>
 </div>
-{% endif %}
 {% endblock %}

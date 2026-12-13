@@ -33,7 +33,7 @@ def setup():
     logging.getLogger("werkzeug").setLevel(logging.WARNING)  # its access lines would print the one-use sign-in token
     # A desktop copy is private to this Mac: no public-host rules, no Postgres, no debugger, no timer endpoint.
     for name in ("DATABASE_URL", "PAYDAY_BASE_URL", "PAYDAY_HTTPS", "PAYDAY_DEBUG", "VERCEL", "CRON_SECRET",
-                 "PAYDAY_SIGNUP_EMAILS", "PAYDAY_SIGNUP_OPEN",
+                 "PAYDAY_SIGNUP_EMAILS", "PAYDAY_SIGNUP_OPEN", "PAYDAY_PROXIES",
                  "PAYDAY_SCHEDULER"):  # nothing is sent until email can be set up, or due reminders would fail for good
         os.environ.pop(name, None)
     os.environ.update(PAYDAY_DB=str(DATA / "payday.db"), PAYDAY_LOCAL_LOGIN="1")

@@ -114,7 +114,7 @@ When test emails to your own address look right, set `PAYDAY_SEND_TO_CLIENTS` to
 
 Import the repository at vercel.com (Hobby plan, free). `vercel.json` places it in Singapore, next to the database.
 
-1. In Settings, then Environment Variables, add `DATABASE_URL`, `SECRET_KEY`, `BREVO_API_KEY`, `SMTP_FROM`, `PAYDAY_HTTPS=1`, `PAYDAY_SEND_TO_CLIENTS`, `PAYDAY_SIGNUP_EMAILS`, `PAYDAY_BASE_URL` (your `https://...vercel.app` address) and `CRON_SECRET` (a long random text). Redeploy. Leave `PAYDAY_SCHEDULER` unset: nothing keeps running between requests.
+1. In Settings, then Environment Variables, add `DATABASE_URL`, `SECRET_KEY`, `BREVO_API_KEY`, `SMTP_FROM`, `PAYDAY_HTTPS=1`, `PAYDAY_SEND_TO_CLIENTS`, `PAYDAY_SIGNUP_EMAILS`, `PAYDAY_BASE_URL` (your `https://...vercel.app` address) and `CRON_SECRET` (a long random text). Redeploy. Leave `PAYDAY_SCHEDULER` unset: nothing keeps running between requests. The limit on sign-in codes (10 an hour per visitor) needs no setting here: PayDay reads the visitor's address from the header [Vercel overwrites](https://vercel.com/docs/headers/request-headers#x-forwarded-for). On Render that header is undocumented, so `PAYDAY_PROXIES` stays unset, and until it is confirmed all visitors may share one limit of 10 codes an hour.
 2. Reminders: at [cron-job.org](https://cron-job.org) (free), call `https://your-address.vercel.app/tasks/send-reminders` every 10 minutes with the request header `Authorization: Bearer <CRON_SECRET>`. It answers `{"sent": 0, "failed": 0}`. Vercel's own daily timer in `vercel.json` is only a backup.
 3. On Vercel an attached invoice file can be at most 3 MB.
 

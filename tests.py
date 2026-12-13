@@ -1581,6 +1581,12 @@ def test_only_the_mac_app_stays_signed_in_after_quitting():
             assert payday.session.permanent is dated, agent
 
 
+def test_mac_app_download_is_offered_to_browsers_but_not_inside_the_app():
+    for agent, shown in (("Mozilla/5.0 Safari/605.1", True), ("Mozilla/5.0 PayDayApp", False)):
+        page = anon().get("/login", headers={"User-Agent": agent}).get_data(as_text=True)
+        assert ("PayDay-mac.zip" in page and "Open Anyway" in page) is shown, agent
+
+
 def test_every_page_links_the_app_manifest_and_icons():
     for page in (anon().get("/login"), client("pwa@example.com").get("/dashboard")):
         html = page.get_data(as_text=True)

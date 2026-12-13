@@ -30,5 +30,6 @@
     </div>
     <p class="hint">We send a 6-digit code to that address. It works with any email provider. New here? The same step creates your account, if this PayDay is open to you.</p>
   </form>
+  {% if "PayDayApp" not in request.user_agent.string %}{% include "_mac_app.html" %}{% endif %}
 </div>
 {% endblock %}

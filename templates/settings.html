@@ -54,8 +54,8 @@
     <li><strong>iPhone or iPad (Safari):</strong> tap Share, then "Add to Home Screen".</li>
     <li><strong>Android (Chrome):</strong> tap the three-dot menu, then "Install app" or "Add to Home screen".</li>
     <li><strong>Computer (Chrome or Edge):</strong> click the install icon at the right end of the address bar.</li>
-    <li><strong>Mac:</strong> <a href="https://github.com/rishabhh077/payday/releases/latest" rel="noopener">download the PayDay app</a>.</li>
   </ul>
+  {% if "PayDayApp" not in request.user_agent.string %}{% include "_mac_app.html" %}{% endif %}
 </section>
 
 <form class="sheet form" method="post" action="{{ url_for('sign_out_everywhere') }}">

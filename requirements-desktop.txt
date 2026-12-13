@@ -1,3 +1,0 @@
-# Only for building the Mac app (deploy/build-mac.sh). The server image does not use this file.
-rumps==0.4.0
-pyinstaller==6.22.3

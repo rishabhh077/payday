@@ -30,10 +30,12 @@
     <a href="{{ url_for('settings') }}" {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>Settings</a>
   </nav>
   <a class="cap" href="{{ url_for('invoice_form') }}">New invoice {{ chip("plus") }}</a>
+  {% if not config.DESKTOP %}
   <form class="signout" method="post" action="{{ url_for('logout') }}">
     {{ csrf_field() }}
     <button class="cap bare line" title="Signed in as {{ g.user.email }}">Sign out</button>
   </form>
+  {% endif %}
   {% else %}
   <nav aria-label="Account">
     <a href="{{ url_for('login') }}" {% if request.endpoint == 'login' %}aria-current="page"{% endif %}>Sign in</a>
@@ -41,7 +43,9 @@
   {% endif %}
 </header>
 <main id="main">
-  {% if g.user and not live_mode %}
+  {% if g.user and config.SENDING_OFF %}
+  <p class="testmode" role="note">This version of PayDay does not send email yet.</p>
+  {% elif g.user and not live_mode %}
   <p class="testmode" role="note">Test mode: emails go to you only.</p>
   {% endif %}
   {% for message in get_flashed_messages() %}

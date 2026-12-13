@@ -4,7 +4,7 @@ A late-invoice reminder tool for freelancers. It stores each invoice, will send 
 
 ## Status
 
-Built in six phases. **All six phases are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app. Phase 10 adds a kit and a guide for putting it online on Oracle Cloud's free tier. Phase 11 adds a no-card free setup: Postgres on Neon, the website on Render, reminders from GitHub Actions and email through Brevo.
+Built in eighteen phases, plus a security pass. **All of them are done.** Phase 1 added the database and the invoice pages. Phase 2 added accounts: sign up, sign in, and sign out, with each user seeing only their own invoices. Phase 3 added reminders: records are created and logged automatically. Phase 4 sends them as real email over SMTP, to your own address only. Phase 5 added safety: failed sends retry, and failures show on a dashboard. Phase 6 added polish: a settings page, editable reminder text, a manual "Send reminder now", and a Docker setup. Phase 7 replaced passwords with sign-in through Google, Microsoft, Yahoo or an emailed code. Phase 8 lets you attach the invoice file to every reminder. Phase 9 makes PayDay installable as an app. Phase 10 adds a kit and a guide for putting it online on Oracle Cloud's free tier. Phase 11 adds a no-card free setup: Postgres on Neon, the website on Render, reminders from GitHub Actions and email through Brevo. Phase 12 added a job that kept the free Render site awake; Phase 18 removed it again when the site moved to Vercel, so nothing keeps a site awake now. Phase 13 added open sign-up, which is off unless you turn it on. Phase 14 makes the server log one line per page request. Phase 15 stops a failed form save from showing the "No connection" page. Phase 16 lets PayDay run on Vercel. The security pass made the debugger opt-in, tightened the content-security policy, and stopped a public instance from letting the first visitor claim it. Phase 17 fixed the offline page under that policy.
 
 Notes on reminders:
 
@@ -12,12 +12,13 @@ Notes on reminders:
 - Changing the due date moves the pending reminders. Marking an invoice paid or archiving it cancels them. Deleting it removes them.
 - A "before due" reminder whose time has already passed is not created. An "after due" reminder is always created, so an invoice entered already overdue gets one as soon as sending exists.
 - Every create, reschedule and cancel is written to the log, and each invoice page lists its reminders. 
+- A reminder re-reads its invoice just before it is sent: if the invoice is now paid, archived or deleted, the reminder is cancelled, not mailed. A reminder that failed for good stays failed after you change the due date or time zone; only "Send reminder now" tries it again.
 
 Notes on sending:
 
 - **Test mode is the default.** Every message goes to the account owner's own address, never the client's. It is marked "[PayDay test]" and names the client it would have gone to.
 - Every reminder ends with a line telling the client they can reply to stop getting reminders. Stopping is done by hand: mark the invoice paid or archive it.
-- **The invoice itself can go with every reminder.** On the invoice form, attach a PDF, PNG or JPG of up to 5 MB. PayDay checks it really is one of those (by its contents, not its name), keeps it with the invoice, shows it on the invoice page, and attaches it to every reminder, scheduled or sent by hand. Choosing a new file replaces the old one; deleting the invoice deletes the file. Files are stored inside the database, so backups include them.
+- **The invoice itself can go with every reminder.** On the invoice form, attach a PDF, PNG or JPG of up to 5 MB (3 MB on Vercel). PayDay checks it really is one of those (by its contents, not its name), keeps it with the invoice, shows it on the invoice page, and attaches it to every reminder, scheduled or sent by hand. Choosing a new file replaces the old one; deleting the invoice deletes the file. Files are stored inside the database, so backups include them.
 - **Sending to clients is opt-in.** Set `PAYDAY_SEND_TO_CLIENTS=1` (only that exact value) and reminders go to each invoice's client email, with the freelancer's address as the reply-to and no test marks. The Settings page shows which mode is on. Before turning it on: check the wording on the Settings page, send yourself a few tests first, and for more than a handful of clients use a domain you own with SPF and DKIM set up at your email provider, so messages do not land in spam. Gmail sends from your Gmail address and has daily sending limits.
 - Set these environment variables: `SMTP_HOST`, `SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` (defaults to `SMTP_USER`), `SMTP_SECURITY` (`starttls` by default, or `ssl`, or `none`). For Gmail use `smtp.gmail.com` and an app password.
 - Due reminders are sent by a background job inside the app when `PAYDAY_SCHEDULER=1` is set (the Docker image sets it). It runs every 10 minutes, or every `PAYDAY_SEND_EVERY_MINUTES`. Without it, run `.venv/bin/python app.py send-reminders` from cron or launchd.
@@ -35,9 +36,11 @@ Notes on accounts:
 
 - A paid or archived invoice can be reopened from its page. Cancelled reminders come back; reminders already sent stay sent.
 - **No passwords.** People sign in with Google, Microsoft (personal Outlook, Hotmail and Live accounts) or Yahoo, or with a 6-digit code emailed to them, which works with any email address. The first sign-in creates the account, if the invite rules allow it.
+- **Who may sign up.** Set `PAYDAY_SIGNUP_EMAILS` to a comma-separated list, and only those emails (and existing accounts) can sign in. With no list, only the very first account can be created. **A public instance needs the list (or open sign-up):** when `PAYDAY_BASE_URL` or `PAYDAY_HTTPS=1` is set and there is neither, nobody can create the first account, so a stranger cannot claim a fresh server.
+- **Open sign-up** is off unless you set `PAYDAY_SIGNUP_OPEN=1`. Then anyone who proves an email (emailed code, or Google, Microsoft or Yahoo) can create an account, and each person sees only their own invoices. It beats the invite list, and existing accounts are unaffected. While it is on, all emails together can ask for at most 60 codes an hour, so one stranger cannot use up the free email quota. Read the risks in [deploy/FREE-CLOUD.md](deploy/FREE-CLOUD.md) before turning it on.
 - Every page needs sign-in except the sign-in pages and `/health`.
-- Emailed codes work once, for 10 minutes. Five wrong tries end a code, and the newest code replaces older ones. Each email can ask for at most 5 codes an hour, and one connection can ask for at most 10 codes an hour, whatever the addresses used. Codes are only sent to existing accounts and invited emails; the next page looks the same either way, so it does not reveal who has an account.
-- Working locally without email: start the development server with `PAYDAY_DEV_CODES=1 .venv/bin/python app.py` and the code is shown on the page instead of emailed. It is off unless you set it, and it never works on a real server (Docker or gunicorn).
+- Emailed codes work once, for 10 minutes. Five wrong tries end a code, and the newest code replaces older ones. Each email can ask for at most 5 codes an hour, and code requests are also rate-limited per connection. Codes are only sent to existing accounts and invited emails (or to anyone, when open sign-up is on); the next page looks the same either way, so it does not reveal who has an account.
+- Working locally without email: start the development server with `PAYDAY_DEBUG=1 PAYDAY_DEV_CODES=1 .venv/bin/python app.py` and the code is shown on the page instead of emailed. It needs the debug server (`PAYDAY_DEBUG=1`), is off unless you set it, and never works on a real server (Docker or gunicorn).
 - Work and school Microsoft accounts can claim any email address without proving it, so only personal Microsoft accounts get the button; work accounts use an emailed code.
 - **Signed in somewhere you shouldn't be?** Settings has "Sign out everywhere else".
 - **Turning on Google, Microsoft or Yahoo:** set `PAYDAY_BASE_URL` to the public address (for example `https://payday.example.org`), then `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (likewise `MICROSOFT_...` and `YAHOO_...`). Register `PAYDAY_BASE_URL/auth/google/callback` (and `/auth/microsoft/callback`, `/auth/yahoo/callback`) as the callback address with each provider. A button only appears once its provider is set up.
@@ -54,6 +57,8 @@ Notes on settings and reminder text:
 
 **For free with no card:** [deploy/FREE-CLOUD.md](deploy/FREE-CLOUD.md) runs PayDay on Neon (a free Postgres database), Render (the website, which sleeps when idle) and GitHub Actions (sends reminders every 15 minutes), with email through Brevo. PayDay uses Postgres whenever `DATABASE_URL` is set, and SQLite otherwise, so your Mac and the tests need nothing new. With `DATABASE_URL` set, `SECRET_KEY` must be set too. `BREVO_API_KEY` sends through Brevo's web API instead of SMTP.
 
+**On Vercel:** the section "Hosting on Vercel instead of Render" in [deploy/FREE-CLOUD.md](deploy/FREE-CLOUD.md) shows how to host the website on Vercel's free plan instead of Render. `vercel.json` puts it in Singapore (`sin1`) and has one timer, daily at 05:00 UTC, that calls `/tasks/send-reminders`. Each call sends at most 10 due reminders, so **Vercel's own timer sends at most 10 reminders a day**. Vercel keeps nothing running between requests, so leave `PAYDAY_SCHEDULER` unset and have something else call the address more often: `GET /tasks/send-reminders` with the header `Authorization: Bearer <CRON_SECRET>`. It answers 404 until `CRON_SECRET` is set and 401 for a wrong header. FREE-CLOUD.md uses cron-job.org (free) every 10 minutes. The GitHub Actions reminders job does not call this address; it sends reminders itself every 15 minutes when the `DATABASE_URL` secret is set. Attached invoice files are limited to 3 MB there, because Vercel refuses requests over 4.5 MB. Set these in Vercel's Environment Variables: `DATABASE_URL`, `SECRET_KEY`, `CRON_SECRET`, `PAYDAY_BASE_URL` (your `https://...vercel.app` address), `PAYDAY_HTTPS=1`, `PAYDAY_SIGNUP_EMAILS`, and the email sender (`BREVO_API_KEY` and `SMTP_FROM`). `PAYDAY_SEND_TO_CLIENTS` stays in test mode until you set it to `1`.
+
 **On a server of your own:** [deploy/DEPLOY.md](deploy/DEPLOY.md) walks through running PayDay for free on an Oracle Cloud server: the server, opening its ports, a free web address, email, the Google, Microsoft and Yahoo sign-in apps, https, daily backups and uptime checks. The files it uses are in `deploy/`: `compose.yaml` (PayDay plus Caddy for https), `Caddyfile`, `.env.example` (every setting, to copy to `deploy/.env`, which is never committed), `backup.sh` and `duckdns.sh`.
 
 ## Install it as an app
@@ -61,7 +66,7 @@ Notes on settings and reminder text:
 PayDay is an installable web app: once it is online over https, people can add it to their phone or computer and it opens in its own window with its own icon. Settings explains how for each device: Share, then "Add to Home Screen" on iPhone; "Install app" in Chrome's menu on Android; the install icon in the address bar on a computer.
 
 - The app needs the internet. Without it, it shows a "No connection" page. Reminders keep going out, because the server sends them, not the device.
-- The service worker (`/sw.js`) only stores that offline page. It never stores invoices or any signed-in page, so nothing private stays on a shared device.
+- The service worker (`/sw.js`) only stores that offline page. It never stores invoices or any signed-in page, so nothing private stays on a shared device. It handles page loads only, so a form save that fails shows the browser's own error, not the "No connection" page.
 - The icons are in `static/icons/`. `icon-source.html` is what they were drawn from; render it at 512 x 512 in a browser to change them.
 
 ## Run it
@@ -72,13 +77,23 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-Then open http://localhost:5055. The database is one file, `payday.db`, created on first run.
+Then open http://localhost:5055. The database is one file, `payday.db`, created on first run. The server listens on `127.0.0.1` only, with the debugger off. `PAYDAY_DEBUG=1` turns the debugger on: use it on your own machine only, because it can let someone who reaches the page run code if they get past the debugger's PIN. `PAYDAY_HOST` changes the address it listens on (default `127.0.0.1`), and `PORT` the port (default 5055).
 
 ## Test it
 
 ```bash
 .venv/bin/python tests.py
 ```
+
+## Desktop app (Mac)
+
+PayDay can run as a menu bar app on one Mac, with no server and no sign-in. It serves the site on `127.0.0.1:5057`, so only this computer can reach it, and opens it in your browser.
+
+- **Build it:** run `deploy/build-mac.sh` on a Mac with Python 3 (3.13 if you have it). It makes `dist/PayDay.app`; drag that to Applications.
+- **First open:** the app is unsigned. If macOS blocks it, open System Settings, then Privacy & Security, and choose "Open Anyway" (on older macOS, right-click the app and choose Open).
+- **Use it:** click "PayDay" in the menu bar, then "Open PayDay". Each click signs your browser in with a link that works once, for 60 seconds. "Quit" stops it. Opening the app a second time just opens the browser again.
+- **Your data** is in `~/Library/Application Support/PayDay/`. To back it up, quit PayDay and copy that whole folder. The log is `~/Library/Logs/PayDay/payday.log`.
+- **This version sends no reminders.** It keeps your invoices and their reminder dates, and they stay pending until email setup arrives in a later version. There is no "Send reminder now" button until then. Once sending arrives, reminders will only go out while PayDay is running, and a "3 days before" reminder found after the due date is cancelled.
 
 ## Deploy it
 
@@ -95,22 +110,24 @@ docker run -d --name payday -p 8000:8000 -v payday-data:/data \
 - The key that signs sign-in cookies is created on first start, next to the database (`/data/payday.db.key` in Docker), and kept across restarts. You can set `SECRET_KEY` instead; keep it the same between runs, or everyone is signed out on each restart. `PAYDAY_HTTPS=1` marks the session cookie secure; only set it when the site is served over https (put a reverse proxy such as Caddy or nginx in front for that).
 - The database lives in the `payday-data` volume.
 - `/health` answers `{"ok": true}` without sign-in when the app and its database are working. Point a free uptime checker at it so you hear when the site is down.
-- Every page tells browsers not to let other sites frame it, and with `PAYDAY_HTTPS=1` to use https only.
+- Every page tells browsers not to let other sites frame it, not to store it (`Cache-Control: no-store`), and to run only PayDay's own scripts (a content-security policy). With `PAYDAY_HTTPS=1` it also says to use https only.
+- The Docker image makes gunicorn log one line per request: method, path, status and seconds, for example `POST /settings 302 0.214s`. It leaves out the query string (sign-in providers send codes in it) and the IP address.
+- SQLite runs in WAL mode and waits up to 5 seconds on a busy database, so you will see `payday.db-wal` and `payday.db-shm` next to `payday.db`. They are normal; leave them alone while the app runs.
 - Reminders are sent by the app itself every 10 minutes, so no cron is needed. Run one copy of the container.
 
 Without Docker: `pip install -r requirements.txt`, then `PAYDAY_SCHEDULER=1 gunicorn --bind 0.0.0.0:8000 --workers 2 app:app`.
 
 ### Back up and restore
 
-Everything is in one SQLite file, so a backup is one file. `python app.py backup <file>` takes a consistent copy while the app is running, writes it to a temporary file first and then moves it into place, so a crash never damages the previous backup. It will not overwrite the live database.
+Everything is in one database, and a backup is one SQLite file. `python app.py backup <file>` takes a consistent copy while the app is running, writes it to a temporary file first and then moves it into place, so a crash never damages the previous backup. It will not overwrite the live database. With `DATABASE_URL` set (Postgres), the same command exports the users, invoices, reminders, send history, reminder texts and invoice files into a SQLite file, as one consistent snapshot; short-lived sign-in codes are left out. The restore steps below are for SQLite; PayDay has no command that loads a backup back into Postgres, but the file opens with any SQLite tool and PayDay can run on it locally.
 
 - Docker, nightly from the host's cron: `docker exec payday python app.py backup /data/backup.db && docker cp payday:/data/backup.db /somewhere/off/the/volume/payday-$(date +\%F).db`. (Cron treats a bare `%` as a newline, so in a crontab it needs the backslash, as here; in a script write plain `%`.) A copy left inside the volume does not protect you if the volume is lost; keep one somewhere else.
 - Without Docker: `.venv/bin/python app.py backup ~/payday-backup.db`.
-- Restore: stop the app, put the backup in place as `payday.db`, delete any `payday.db-journal` next to it (a leftover one from a crash could be replayed onto the restored file), and start it again. In Docker:
+- Restore: stop the app, put the backup in place as `payday.db`, delete `payday.db-wal`, `payday.db-shm` and any `payday.db-journal` next to it (leftovers from the old database could be replayed onto the restored file), and start it again. In Docker:
 
   ```bash
   docker stop payday && docker run --rm --user root -v payday-data:/data -v "$PWD":/restore payday \
-    sh -c 'cp /restore/payday-YYYY-MM-DD.db /data/payday.db && chown payday /data/payday.db && chmod 600 /data/payday.db && rm -f /data/payday.db-journal' \
+    sh -c 'cp /restore/payday-YYYY-MM-DD.db /data/payday.db && chown payday /data/payday.db && chmod 600 /data/payday.db && rm -f /data/payday.db-wal /data/payday.db-shm /data/payday.db-journal' \
     && docker start payday
   ```
 

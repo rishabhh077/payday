@@ -1,0 +1,26 @@
+# Builds the Mac app. A version tag (v1.0) also publishes it on the Releases page.
+name: mac-app
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["mac/**", "deploy/build-mac.sh", "static/icons/**", ".github/workflows/mac-app.yml"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) export VERSION="${GITHUB_REF_NAME#v}" ;; esac
+          deploy/build-mac.sh
+          lipo -archs dist/PayDay.app/Contents/MacOS/PayDay
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/PayDay-mac.zip --title "PayDay for Mac ${GITHUB_REF_NAME#v}" --notes "Download PayDay-mac.zip, open it, and drag PayDay into Applications. The first time, macOS blocks it because it is not notarised: open System Settings, then Privacy & Security, and choose Open Anyway. It needs the internet and uses the same account as the website."

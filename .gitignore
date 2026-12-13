@@ -5,6 +5,5 @@ __pycache__/
 .claude/
 *.key
 deploy/.env
-.venv-desktop/
 build/
 dist/

@@ -7,6 +7,5 @@ __pycache__/
 .secret_key
 *.key
 deploy/
-.venv-desktop/
 build/
 dist/

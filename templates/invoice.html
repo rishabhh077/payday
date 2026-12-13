@@ -43,7 +43,6 @@
   <dt>{{ "Before due date" if r.type == "before_due" else "After due date" if r.type == "after_due" else "Manual" }}</dt>
   <dd>
     {%- if r.status == "sent" %}Sent {{ (r.sent_at or r.scheduled_for)|local }}
-    {%- elif config.SENDING_OFF and r.status == "pending" and (r.attempts or r.scheduled_for <= now_iso) %}Due. This version of PayDay does not send email yet.
     {%- elif r.status == "pending" and r.attempts %}Attempt {{ r.attempts }} failed, trying again at {{ r.scheduled_for|local }}
     {%- elif r.status == "pending" and r.scheduled_for <= now_iso %}Due now, goes out at the next run
     {%- elif r.status == "pending" %}Scheduled for {{ r.scheduled_for|local }}
@@ -82,12 +81,10 @@
     </div>
     <button class="cap land">Mark as paid {{ chip("check") }}</button>
   </form>
-  {% if not config.SENDING_OFF %}
   <form method="post" action="{{ url_for('remind', invoice_id=inv.id) }}">
     {{ csrf_field() }}
     <button class="cap">Send reminder now {{ chip() }}</button>
   </form>
-  {% endif %}
   <a class="cap sky" href="{{ url_for('invoice_form', invoice_id=inv.id) }}">Edit {{ chip() }}</a>
   {% endif %}
   {% if inv.status != "open" %}

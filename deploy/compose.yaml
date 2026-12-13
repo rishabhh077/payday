@@ -7,6 +7,7 @@ services:
     env_file: .env
     environment:
       PAYDAY_HTTPS: "1"
+      PAYDAY_PROXIES: "1"        # Caddy, so the sign-in limit is per visitor
     volumes:
       - payday-data:/data          # the database, its key and the uploaded invoices
     restart: unless-stopped

@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS login_codes (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
-  used INTEGER NOT NULL DEFAULT 0
+  used INTEGER NOT NULL DEFAULT 0,
+  ip_hash TEXT  -- keyed hash of the asker's address, for the per-connection limit
 );
 CREATE INDEX IF NOT EXISTS login_codes_by_email ON login_codes (email, created_at);
 

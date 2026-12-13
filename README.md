@@ -85,6 +85,16 @@ Then open http://localhost:5055. The database is one file, `payday.db`, created 
 .venv/bin/python tests.py
 ```
 
+## Desktop app (Mac)
+
+PayDay can run as a menu bar app on one Mac, with no server and no sign-in. It serves the site on `127.0.0.1:5057`, so only this computer can reach it, and opens it in your browser.
+
+- **Build it:** run `deploy/build-mac.sh` on a Mac with Python 3 (3.13 if you have it). It makes `dist/PayDay.app`; drag that to Applications.
+- **First open:** the app is unsigned. If macOS blocks it, open System Settings, then Privacy & Security, and choose "Open Anyway" (on older macOS, right-click the app and choose Open).
+- **Use it:** click "PayDay" in the menu bar, then "Open PayDay". Each click signs your browser in with a link that works once, for 60 seconds. "Quit" stops it. Opening the app a second time just opens the browser again.
+- **Your data** is in `~/Library/Application Support/PayDay/`. To back it up, quit PayDay and copy that whole folder. The log is `~/Library/Logs/PayDay/payday.log`.
+- **This version sends no reminders.** It keeps your invoices and their reminder dates, and they stay pending until email setup arrives in a later version. There is no "Send reminder now" button until then. Once sending arrives, reminders will only go out while PayDay is running, and a "3 days before" reminder found after the due date is cancelled.
+
 ## Deploy it
 
 PayDay needs one process for the website and one job that sends reminders. The database is a single SQLite file, so run one copy of the app.

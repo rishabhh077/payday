@@ -30,7 +30,7 @@
 
 <form class="sheet form" method="post" novalidate>
   {{ csrf_field() }}
-  <p class="hint">{% if live %}Reminders go to your clients' email addresses, with your address as the reply-to.{% else %}Test mode: every reminder goes to your own address only, never to the client.{% endif %}</p>
+  <p class="hint">{% if config.SENDING_OFF %}This version of PayDay does not send email yet.{% elif live %}Reminders go to your clients' email addresses, with your address as the reply-to.{% else %}Test mode: every reminder goes to your own address only, never to the client.{% endif %}</p>
   {{ field("name", "Your name", hint="Signs each reminder", attrs='autocomplete="name" maxlength="100"') }}
   <div class="field">
     <label for="time_zone">Time zone <span class="hint">Reminders go out at 10:00 here</span></label>
@@ -47,6 +47,7 @@
   </div>
 </form>
 
+{% if not config.DESKTOP %}
 <section class="sheet form" aria-labelledby="install-heading">
   <h2 id="install-heading">Install PayDay as an app</h2>
   <p class="hint">It gets its own icon and window, and works on phones and computers.</p>
@@ -65,4 +66,5 @@
     <button class="cap bare line">Sign out everywhere else</button>
   </div>
 </form>
+{% endif %}
 {% endblock %}

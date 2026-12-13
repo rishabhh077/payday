@@ -66,8 +66,10 @@ CREATE TABLE IF NOT EXISTS login_codes (
   created_at TEXT COLLATE "C" NOT NULL,
   expires_at TEXT COLLATE "C" NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
-  used INTEGER NOT NULL DEFAULT 0
+  used INTEGER NOT NULL DEFAULT 0,
+  ip_hash TEXT  -- keyed hash of the asker's address, for the per-connection limit
 );
+ALTER TABLE login_codes ADD COLUMN IF NOT EXISTS ip_hash TEXT;  -- databases made before the column
 CREATE INDEX IF NOT EXISTS login_codes_by_email ON login_codes (email, created_at);
 
 CREATE TABLE IF NOT EXISTS invoice_files (

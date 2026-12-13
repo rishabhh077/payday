@@ -10,6 +10,7 @@ services:
     envVars:
       - key: SECRET_KEY
         generateValue: true      # made once by Render and kept; signs sign-in cookies
+      # PAYDAY_PROXIES is left unset: Render does not document its X-Forwarded-For (see deploy/FREE-CLOUD.md).
       - key: PAYDAY_HTTPS
         value: "1"
       - key: PAYDAY_SCHEDULER

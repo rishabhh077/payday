@@ -1032,16 +1032,25 @@ def test_every_reminder_tells_the_client_how_to_opt_out():
 
 def ask_code(c, email):
     """Ask for a sign-in code; returns (response, [(email, code) actually emailed])."""
-    payday._ip_attempts.clear()  # the per-IP limit gets its own check; these are about one mailbox
+    forget_connections()  # the per-IP limit gets its own check; these are about one mailbox
     return _ask(c, email)
 
 
-def _ask(c, email, ip=None):
+def forget_connections():
+    db = payday.connect()
+    db.execute("UPDATE login_codes SET ip_hash=NULL")
+    db.commit()
+    db.close()
+
+
+def _ask(c, email, ip=None, forwarded=None):
     """POST /login with send_code stubbed out, so no check can send a real email. ip pretends another connection."""
     sent, saved = [], payday.send_code
     payday.send_code = lambda to, code: sent.append((to, code))
     try:
         env = {"environ_overrides": {"REMOTE_ADDR": ip}} if ip else {}
+        if forwarded:
+            env["headers"] = {"X-Forwarded-For": forwarded}
         return c.post("/login", data={"email": email, "_csrf": "t"}, **env), sent
     finally:
         payday.send_code = saved
@@ -1112,7 +1121,7 @@ def test_no_code_is_sent_to_strangers_but_the_page_looks_the_same():
 
 
 def test_sign_in_codes_are_capped_per_connection_as_well_as_per_email():
-    payday._ip_attempts.clear()
+    forget_connections()
     try:
         for i in range(payday.LOGIN_IP_PER_HOUR):  # known address or not, one connection only gets so many
             r, sent = _ask(anon(), f"ip{i}@example.com")
@@ -1124,14 +1133,77 @@ def test_sign_in_codes_are_capped_per_connection_as_well_as_per_email():
         assert r.status_code == 302 and sent == []
         # The per-email limit still stands next to it: 5 codes for one mailbox, from a connection under its own cap.
         client("ipmail@example.com")
-        payday._ip_attempts.clear()
+        forget_connections()
         for _ in range(payday.CODE_REQUESTS_PER_HOUR):
             r, sent = _ask(anon(), "ipmail@example.com")
             assert len(sent) == 1
         r, sent = _ask(anon(), "ipmail@example.com")
         assert r.status_code == 400 and sent == [] and "this email" in r.get_data(as_text=True)
     finally:
-        payday._ip_attempts.clear()
+        forget_connections()
+
+
+def _fill_limit(prefix, **how):
+    for i in range(payday.LOGIN_IP_PER_HOUR):
+        assert _ask(anon(), f"{prefix}{i}@example.com", **how)[0].status_code == 302, i
+
+
+def test_forged_forwarded_header_is_ignored_without_a_proxy_setting():
+    forget_connections()
+    _fill_limit("forge")
+    assert _ask(anon(), "forge-more@example.com", forwarded="198.51.100.9")[0].status_code == 400
+    forget_connections()
+
+
+def test_behind_one_trusted_proxy_each_visitor_has_their_own_limit():
+    saved = payday.app.wsgi_app
+    payday.app.wsgi_app = payday.ProxyFix(saved, x_for=1, x_proto=0, x_host=0)
+    try:
+        forget_connections()
+        _fill_limit("proxy", forwarded="198.51.100.1")
+        assert _ask(anon(), "proxy-more@example.com", forwarded="198.51.100.1")[0].status_code == 400
+        assert _ask(anon(), "proxy-other@example.com", forwarded="198.51.100.2")[0].status_code == 302
+        # The proxy appends the real address last, so anything the visitor wrote before it is not believed.
+        assert _ask(anon(), "proxy-fake@example.com", forwarded="203.0.113.9, 198.51.100.1")[0].status_code == 400
+    finally:
+        payday.app.wsgi_app = saved
+        forget_connections()
+
+
+def test_proxy_setting_is_read_at_start():
+    import subprocess
+    import sys
+    env = {**os.environ, "PAYDAY_DB": os.path.join(tempfile.mkdtemp(), "proxy.db")}
+    env.pop("PAYDAY_PROXIES", None)
+    env.pop("VERCEL", None)
+    code = "import app; w = app.app.wsgi_app; print(isinstance(w, app.ProxyFix) and (w.x_for, w.x_proto, w.x_host))"
+    for extra, want in (({}, "False"), ({"PAYDAY_PROXIES": "0"}, "False"), ({"PAYDAY_PROXIES": "2"}, "(2, 0, 0)"),
+                        ({"VERCEL": "1"}, "(1, 0, 0)"), ({"VERCEL": "1", "PAYDAY_PROXIES": "0"}, "False")):
+        r = subprocess.run([sys.executable, "-c", code], env={**env, **extra},
+                           capture_output=True, text=True, timeout=60, cwd=os.path.dirname(os.path.abspath(__file__)))
+        assert r.stdout.strip() == want, (extra, r.stdout, r.stderr)
+
+
+def test_connection_count_lives_in_the_database_without_the_address():
+    forget_connections()
+    _fill_limit("kept", ip="203.0.113.50")
+    kept = rows("SELECT ip_hash FROM login_codes WHERE email LIKE 'kept%'")
+    assert len(kept) == payday.LOGIN_IP_PER_HOUR and all(len(r[0]) == 64 and "203.0.113" not in r[0] for r in kept)
+    assert _ask(anon(), "kept-more@example.com", ip="203.0.113.50")[0].status_code == 400
+    forget_connections()  # emptying the column is all it takes: nothing is remembered in the process
+    assert _ask(anon(), "kept-again@example.com", ip="203.0.113.50")[0].status_code == 302
+    forget_connections()
+
+
+def test_login_codes_table_without_the_address_column_is_upgraded():
+    db = payday.connect()
+    db.execute("ALTER TABLE login_codes DROP COLUMN ip_hash")
+    db.commit()
+    db.close()
+    payday.init_db()
+    assert _ask(anon(), "upgraded@example.com")[0].status_code == 302
+    assert len(rows("SELECT ip_hash FROM login_codes WHERE email='upgraded@example.com'")[0][0]) == 64
+    forget_connections()
 
 
 def test_five_code_requests_an_hour_per_email_known_or_not():
@@ -1517,7 +1589,7 @@ def test_server_settings_template_covers_every_setting_the_app_reads():
     template = open(os.path.join(here, "deploy", ".env.example")).read()
     listed = set(re.findall(r"^([A-Z_]+)=", template, re.M))
     not_for_servers = {"PAYDAY_DB", "PAYDAY_SCHEDULER", "PAYDAY_HTTPS", "PAYDAY_DEV_CODES", "PORT", "SECRET_KEY",
-                       "SMTP_SECURITY", "DATABASE_URL", "VERCEL", "CRON_SECRET"}  # the last two are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
+                       "SMTP_SECURITY", "DATABASE_URL", "PAYDAY_PROXIES", "VERCEL", "CRON_SECRET"}  # the last two are Vercel only; set by the image or compose, dev-only, rarely changed, or free-cloud only
     assert used - not_for_servers - listed == set(), used - not_for_servers - listed
     gitignore = open(os.path.join(here, ".gitignore")).read()
     assert "deploy/.env" in gitignore.split()  # the filled-in secrets never get committed

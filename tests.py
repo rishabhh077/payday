@@ -1761,6 +1761,48 @@ def test_dashboard_explains_late_reminders_on_the_desktop():
     assert "does not send email yet" in page and "may have stopped" not in page
 
 
+def test_nothing_can_be_queued_while_sending_is_off():
+    c = client("off@example.com")
+    post(c, "/invoices/new", **{**GOOD, "due_date": "2099-06-10"})
+    inv = rows("SELECT MAX(id) FROM invoices")[0][0]
+    pages = lambda: [c.get(u).get_data(as_text=True) for u in (f"/invoices/{inv}", "/settings")]
+    before = len(rows("SELECT 1 FROM reminders WHERE invoice_id=?", inv))
+    on = pages()
+    assert "Send reminder now" in on[0] and all("Test mode" in p and "does not send email" not in p for p in on)
+    db = payday.connect()
+    db.execute("UPDATE reminders SET scheduled_for='2000-01-01T00:00:00+00:00' WHERE invoice_id=?", (inv,))
+    db.commit()
+    db.close()
+    payday.app.config["SENDING_OFF"] = True
+    try:
+        assert post(c, f"/invoices/{inv}/remind").status_code == 302
+        assert "does not send email yet" in c.get(f"/invoices/{inv}").get_data(as_text=True)
+        off = pages()
+    finally:
+        del payday.app.config["SENDING_OFF"]
+    assert len(rows("SELECT 1 FROM reminders WHERE invoice_id=?", inv)) == before  # nothing stored
+    assert "Send reminder now" not in off[0] and "next run" not in off[0]
+    assert all("does not send email yet" in p and "Test mode" not in p for p in off)
+
+
+def test_desktop_has_no_sign_out_or_emailed_codes():
+    c = client("desk@example.com")
+    assert ">Sign out<" in c.get("/dashboard").get_data(as_text=True)
+    assert "Email me a code" in payday.app.test_client().get("/login").get_data(as_text=True)
+    web_only = ("Sign out everywhere else", "Install PayDay as an app")
+    assert all(t in c.get("/settings").get_data(as_text=True) for t in web_only)
+    payday.app.config["DESKTOP"] = True
+    try:
+        home = c.get("/dashboard").get_data(as_text=True)
+        login = payday.app.test_client().get("/login").get_data(as_text=True)
+        settings = c.get("/settings").get_data(as_text=True)
+    finally:
+        del payday.app.config["DESKTOP"]
+    assert ">Sign out<" not in home
+    assert not any(t in settings for t in web_only) and "Save settings" in settings
+    assert "then Open PayDay" in login and "Email me a code" not in login and "No password needed" not in login
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

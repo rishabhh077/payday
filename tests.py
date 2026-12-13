@@ -1573,10 +1573,11 @@ def test_static_files_are_tagged_by_content_not_date():
 
 def test_only_the_mac_app_stays_signed_in_after_quitting():
     # a WKWebView drops a session cookie on quit, so the app gets a dated one; a browser keeps today's behaviour
+    client("stay@example.com")  # makes the account; sign-up is closed to find_or_create_user here
+    uid = rows("SELECT id FROM users WHERE email=?", "stay@example.com")[0][0]
     for agent, dated in (("Mozilla/5.0 PayDayApp", True), ("Mozilla/5.0 Safari/605.1", False)):
         with payday.app.test_request_context("/login", headers={"User-Agent": agent}):
-            db = payday.get_db()
-            payday.sign_in(payday.find_or_create_user(db, "stay@example.com"))
+            payday.sign_in(uid)
             assert payday.session.permanent is dated, agent
 
 

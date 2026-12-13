@@ -141,6 +141,8 @@ It should answer `{"ok": true}`. Open the address in your browser, sign in with 
 
 If it doesn't work, `docker compose logs caddy` shows certificate problems (usually step 3 or 4), and `docker compose logs payday` shows app problems.
 
+`PAYDAY_PROXIES` (already `1` in `compose.yaml`, for Caddy) is how many proxies add to `X-Forwarded-For`, so the sign-in code limit counts each visitor. Leave it unset if PayDay is reachable without a proxy, or anyone could forge their address.
+
 ## 9. Back up every day
 
 ```bash

@@ -88,7 +88,7 @@ PayDay can run as a menu bar app on one Mac, with no server and no sign-in. It s
 - **First open:** the app is unsigned. If macOS blocks it, open System Settings, then Privacy & Security, and choose "Open Anyway" (on older macOS, right-click the app and choose Open).
 - **Use it:** click "PayDay" in the menu bar, then "Open PayDay". Each click signs your browser in with a link that works once, for 60 seconds. "Quit" stops it. Opening the app a second time just opens the browser again.
 - **Your data** is in `~/Library/Application Support/PayDay/`. To back it up, quit PayDay and copy that whole folder. The log is `~/Library/Logs/PayDay/payday.log`.
-- **This version sends no reminders.** It keeps your invoices and their reminder dates, and they stay pending until email setup arrives in a later version. "Send reminder now" fails with "SMTP is not configured" until then. Once sending arrives, reminders will only go out while PayDay is running, and a "3 days before" reminder found after the due date is cancelled.
+- **This version sends no reminders.** It keeps your invoices and their reminder dates, and they stay pending until email setup arrives in a later version. There is no "Send reminder now" button until then. Once sending arrives, reminders will only go out while PayDay is running, and a "3 days before" reminder found after the due date is cancelled.
 
 ## Deploy it
 

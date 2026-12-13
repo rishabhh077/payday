@@ -1308,6 +1308,10 @@ def remind(invoice_id):
     inv = get_invoice(invoice_id)
     if inv["status"] != "open":
         abort(400)
+    if app.config.get("SENDING_OFF"):
+        # Refused before anything is stored: a queued manual reminder would go out once sending is turned on.
+        flash("This version of PayDay does not send email yet.")
+        return redirect(url_for("invoice", invoice_id=invoice_id))
     db, t = get_db(), now()
     hour_ago = (datetime.now(timezone.utc) - MANUAL_GAP).isoformat(timespec="seconds")
     if POSTGRES:

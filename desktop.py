@@ -99,7 +99,9 @@ def main():
         return
 
     import app  # after setup(): it reads PAYDAY_DB at import
-    app.app.config["SENDING_OFF"] = True  # the dashboard says so instead of blaming a stopped sender
+    # Two flags, because slice 2 turns sending on while the desktop still has no sign-in.
+    app.app.config["DESKTOP"] = True  # no "Sign out", and the sign-in page points at the menu bar
+    app.app.config["SENDING_OFF"] = True  # no manual send, and the pages say email is not sent yet
     import rumps
     import rumps.rumps
 

@@ -196,7 +196,8 @@ def init_db():
             for change in ("users ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''",
                            "users ADD COLUMN followup_7 TEXT NOT NULL DEFAULT ''",
                            "users ADD COLUMN followup_14 TEXT NOT NULL DEFAULT ''",
-                           "reminders ADD COLUMN followup INTEGER NOT NULL DEFAULT 0"):
+                           "reminders ADD COLUMN followup INTEGER NOT NULL DEFAULT 0",
+                           "reminders ADD COLUMN warned INTEGER NOT NULL DEFAULT 0"):
                 try:  # databases made before the column
                     db.execute(f"ALTER TABLE {change}")
                 except sqlite3.OperationalError as e:
@@ -328,6 +329,7 @@ def send_reminders_task():
     if not secrets.compare_digest(request.headers.get("Authorization", "").encode(), f"Bearer {secret}".encode()):
         abort(401)
     sent, failed = send_due_reminders(limit=TASK_BATCH)
+    send_heads_ups(limit=TASK_BATCH - sent - failed)  # whatever is left of this run's mail calls
     return {"sent": sent, "failed": failed}
 
 
@@ -775,8 +777,8 @@ def sync_reminders(db, invoice_id, due_date, tz):
                 log.info("reminder created: invoice=%s type=%s scheduled_for=%s", invoice_id, kind, want)
         elif want:
             if row["status"] != "pending" or row["scheduled_for"] != want or row["followup"] != followup:
-                db.execute("UPDATE reminders SET scheduled_for=?, followup=?, status='pending', attempts=0, last_error=NULL "
-                           "WHERE id=?", (want, followup, row["id"]))
+                db.execute("UPDATE reminders SET scheduled_for=?, followup=?, status='pending', attempts=0, last_error=NULL, "
+                           "warned=0 WHERE id=?", (want, followup, row["id"]))
                 log.info("reminder rescheduled: invoice=%s type=%s scheduled_for=%s", invoice_id, kind, want)
         elif row["status"] == "pending":
             db.execute("UPDATE reminders SET status='cancelled' WHERE id=?", (row["id"],))
@@ -963,7 +965,7 @@ def log_attempt(db, reminder_id, at, to_addr, error):
 IN_FLIGHT = "PayDay stopped while sending this reminder, so it may or may not have gone out."
 MAX_ATTEMPTS = 3  # R6: the first try plus two retries
 RETRY_DELAY = timedelta(hours=1)
-PER_ACCOUNT_DAILY = 20  # reminder emails one account can send in 24 hours
+PER_ACCOUNT_DAILY = 20  # reminders and heads-ups one account can cause in 24 hours
 ALL_DAILY = 200  # all accounts together: the rest of Brevo's free 300 a day stays for sign-in codes
 
 
@@ -977,7 +979,7 @@ def take_send_slot(db, user_id, at):
     mine, everyone = db.execute("SELECT COUNT(CASE WHEN user_id=? THEN 1 END), COUNT(*) FROM sends", (user_id,)).fetchone()
     why = None
     if mine >= PER_ACCOUNT_DAILY:
-        why = f"Daily limit reached: one account can send {PER_ACCOUNT_DAILY} reminder emails in 24 hours."
+        why = f"Daily limit reached: {PER_ACCOUNT_DAILY} reminder and heads-up emails in 24 hours."
     elif everyone >= ALL_DAILY:
         why = "PayDay has reached its email limit for today."
     else:
@@ -1083,7 +1085,7 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
             if later_days:  # the same row moves on to the next follow-up, unless the invoice was just settled
                 db.execute("UPDATE reminders SET status=CASE WHEN EXISTS (SELECT 1 FROM invoices WHERE id=? AND "
                            "status='open') THEN 'pending' ELSE 'cancelled' END, followup=?, scheduled_for=?, sent_at=?, "
-                           "attempts=0, last_error=NULL WHERE id=?",
+                           "attempts=0, last_error=NULL, warned=0 WHERE id=?",
                            (r["invoice_id"], later_days, followup_time(inv["due_date"], later_days, tz_of(user), t), t, r["id"]))
             else:
                 db.execute("UPDATE reminders SET status='sent', sent_at=?, last_error=NULL WHERE id=?", (t, r["id"]))
@@ -1097,6 +1099,57 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
     return sent, failed
 
 
+def heads_up_message(user, coming):
+    site = os.environ.get("PAYDAY_BASE_URL", "").rstrip("/")  # not set in the backup timer: the email then has no links
+    lines = []
+    for r in coming:
+        when = datetime.fromisoformat(r["scheduled_for"]).astimezone(tz_of(user)).strftime("%d %b at %H:%M")
+        lines.append(f"- {r['client_name']}: {r['currency']} {money_text(r['amount'])}, reminder goes {when}")
+        if site:
+            lines.append(f"  {site}/invoices/{r['invoice_id']}")
+    msg = EmailMessage()
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain=sender_domain())
+    msg["To"] = user["email"]
+    msg["Subject"] = (f"PayDay will remind {' '.join(coming[0]['client_name'].split())} soon" if len(coming) == 1
+                      else f"PayDay will send {len(coming)} reminders soon")
+    msg.set_content("Already paid? Open PayDay and mark the invoice as paid, and its reminder is cancelled. "
+                    "If not, there is nothing to do.\n\n" + "\n".join(lines) + "\n")
+    return msg
+
+
+def send_heads_ups(at=None, limit=None):
+    """Tell each account, in one email, which clients PayDay will remind in the next 24 hours, so a paid invoice can be
+    marked before its client is chased. Once for each scheduled reminder, never retried. Returns the emails sent."""
+    t = at or now()
+    until = (datetime.fromisoformat(t) + timedelta(days=1)).isoformat(timespec="seconds")
+    sent = 0
+    with closing(connect()) as db:
+        # A retry or a reminder held by the daily limit is not news, hence attempts and last_error.
+        rows = db.execute(
+            "SELECT r.id, r.scheduled_for, i.id AS invoice_id, i.user_id, i.client_name, i.currency, i.amount "
+            "FROM reminders r JOIN invoices i ON i.id=r.invoice_id WHERE r.status='pending' AND i.status='open' "
+            "AND r.type != 'manual' AND r.warned=0 AND r.attempts=0 AND r.last_error IS NULL "
+            "AND r.scheduled_for > ? AND r.scheduled_for <= ? ORDER BY r.scheduled_for", (t, until)).fetchall()
+        accounts = {}
+        for r in rows:
+            accounts.setdefault(r["user_id"], []).append(r)
+        for user_id, coming in list(accounts.items())[:limit]:
+            # Claim before sending, so overlapping runs send one email between them.
+            claimed = [r for r in coming
+                       if db.execute("UPDATE reminders SET warned=1 WHERE id=? AND warned=0", (r["id"],)).rowcount]
+            db.commit()
+            if not claimed or take_send_slot(db, user_id, t):
+                continue
+            user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            try:
+                smtp_send(heads_up_message(user, claimed))
+                sent += 1
+            except Exception as e:  # noqa: BLE001 - a lost heads-up must not stop the run
+                log.warning("heads-up failed: user=%s error=%s", user_id, scrub(e))
+    return sent
+
+
 # --- scheduler (Polish 1) ---------------------------------------------------
 # With PAYDAY_SCHEDULER=1 every web process sends due reminders every PAYDAY_SEND_EVERY_MINUTES (default 10).
 # Several processes can run it at once: each reminder is claimed before sending, so none goes out twice.
@@ -1108,6 +1161,7 @@ def scheduler_loop(interval, rounds=None):
         n += 1
         try:
             send_due_reminders()
+            send_heads_ups()
         except Exception:  # noqa: BLE001 - one bad run (database busy, say) must not stop the loop
             log.exception("reminder run failed; trying again next round")
         if rounds is None or n < rounds:
@@ -1501,6 +1555,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["send-reminders"]:
         # Run this every few minutes (cron, launchd, or a loop).
         s, f = send_due_reminders()
+        send_heads_ups()
         print(f"sent {s}, failed attempts {f} (retried hourly, up to {MAX_ATTEMPTS} tries each)")
         sys.exit(1 if f else 0)
     if sys.argv[1:]:

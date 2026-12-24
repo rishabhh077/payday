@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   created_at TEXT NOT NULL,
-  followup INTEGER NOT NULL DEFAULT 0  -- on the after_due row: 0, then 7 and 14 as it moves to each follow-up
+  followup INTEGER NOT NULL DEFAULT 0,  -- on the after_due row: 0, then 7 and 14 as it moves to each follow-up
+  warned INTEGER NOT NULL DEFAULT 0  -- 1 once the owner has had a heads-up about the current scheduled_for
 );
 -- R3: one scheduled reminder per invoice and type; manual sends may repeat.
 CREATE UNIQUE INDEX IF NOT EXISTS reminders_one_per_type

@@ -43,9 +43,11 @@ CREATE TABLE IF NOT EXISTS reminders (
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   created_at TEXT COLLATE "C" NOT NULL,
-  followup INTEGER NOT NULL DEFAULT 0  -- on the after_due row: 0, then 7 and 14 as it moves to each follow-up
+  followup INTEGER NOT NULL DEFAULT 0,  -- on the after_due row: 0, then 7 and 14 as it moves to each follow-up
+  warned INTEGER NOT NULL DEFAULT 0  -- 1 once the owner has had a heads-up about the current scheduled_for
 );
 ALTER TABLE reminders ADD COLUMN IF NOT EXISTS followup INTEGER NOT NULL DEFAULT 0;  -- databases made before it
+ALTER TABLE reminders ADD COLUMN IF NOT EXISTS warned INTEGER NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS reminders_one_per_type
   ON reminders (invoice_id, type) WHERE type != 'manual';
 

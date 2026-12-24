@@ -422,7 +422,7 @@ def test_real_smtp_conversation():
     os.environ.update(SMTP_HOST="127.0.0.1", SMTP_PORT=str(srv.server_address[1]),
                       SMTP_SECURITY="none", SMTP_FROM="payday@example.com")
     try:
-        user = {"email": "me@example.com", "name": "Me"}
+        user = {"email": "me@example.com", "name": "Me", "payment_details": ""}
         inv = {"client_name": "Kavya", "client_email": "k@example.com", "amount": 1000, "currency": "INR",
                "description": "", "due_date": "2099-01-01"}
         payday.smtp_send(payday.build_message(user, inv, "after_due"))
@@ -621,6 +621,31 @@ def test_daily_limits_hold_reminders_without_losing_them_or_blocking_others():
     finally:
         payday.smtp_send, payday.PER_ACCOUNT_DAILY, payday.ALL_DAILY = saved
         execute("DELETE FROM sends")
+
+
+def test_payment_details_go_on_every_reminder():
+    c = client("pay-how@example.com")
+    inv = _post_invoice(c, "2099-06-10")
+    form = dict(name="", time_zone="Asia/Kolkata", before_due="", after_due="")
+    assert post(c, "/settings", **form, payment_details="x" * 501).status_code == 400
+    assert post(c, "/settings", **form, payment_details="UPI: me@bank\r\nPayPal: paypal.me/me").status_code == 302
+    box = _Outbox()
+    saved = _with_outbox(box)
+    try:
+        post(c, f"/invoices/{inv}/remind")
+    finally:
+        payday.smtp_send = saved
+    assert "How to pay:\nUPI: me@bank\nPayPal: paypal.me/me" in box.msgs[0].get_content()
+    assert "How to pay:" in c.get("/settings").get_data(as_text=True)  # the preview shows it too
+
+
+def test_users_table_without_payment_details_is_upgraded():
+    db = payday.connect()
+    db.execute("ALTER TABLE users DROP COLUMN payment_details")
+    db.commit()
+    db.close()
+    payday.init_db()
+    assert rows("SELECT payment_details FROM users LIMIT 1")[0][0] == ""
 
 
 def test_scheduler_runs_every_round_and_survives_a_failed_run():
@@ -902,7 +927,7 @@ def test_invoice_page_flags_overdue_and_explains_a_failed_reminder():
 # --- Polish 5: Message-ID uses the sender's domain ---
 
 def test_message_id_uses_the_sending_domain():
-    user, inv = {"email": "me@example.com", "name": "Me"}, {"client_name": "K", "client_email": "k@example.com", "amount": 100,
+    user, inv = {"email": "me@example.com", "name": "Me", "payment_details": ""}, {"client_name": "K", "client_email": "k@example.com", "amount": 100,
                                                             "currency": "INR", "description": "", "due_date": "2099-01-01"}
     saved = {k: os.environ.pop(k, None) for k in ("SMTP_FROM", "SMTP_USER")}
     try:
@@ -1706,7 +1731,7 @@ def test_brevo_api_gets_text_reply_to_and_the_invoice_file():
     urllib.request.urlopen = lambda req, timeout=None: (sent.append(req), Ok())[1]
     os.environ.update(BREVO_API_KEY="xkeysib-test", SMTP_FROM="PayDay Bot <bot@payday.example>", PAYDAY_SEND_TO_CLIENTS="1")
     try:
-        user = {"email": "me@example.com", "name": "Me"}
+        user = {"email": "me@example.com", "name": "Me", "payment_details": ""}
         inv = {"client_name": "Kavya", "client_email": "kavya@example.com", "amount": 4800000, "currency": "INR",
                "description": "", "due_date": "2099-01-01"}
         payday.smtp_send(payday.build_message(user, inv, "after_due", None,

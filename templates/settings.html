@@ -48,6 +48,8 @@
   <p class="hint">In these texts you can use{% for n in variables %}<code>{{ '{' ~ n ~ '}' }}</code>{{ ", " if not loop.last }}{% endfor %}. Clear a box to go back to the default text.</p>
   {{ text("before_due", "Reminder 3 days before the due date") }}
   {{ text("after_due", "Reminder 1 day after the due date") }}
+  {{ text("followup_7", "First follow-up, 7 days after the due date") }}
+  {{ text("followup_14", "Final follow-up, 14 days after the due date") }}
   <div class="actions">
     <button class="cap">Save settings {{ chip("check") }}</button>
   </div>

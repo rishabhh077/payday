@@ -40,12 +40,12 @@
 {% if reminders %}
 <dl class="facts">
   {% for r in reminders %}
-  <dt>{{ "Before due date" if r.type == "before_due" else "After due date" if r.type == "after_due" else "Manual" }}</dt>
+  <dt>{{ "Before due date" if r.type == "before_due" else "First follow-up" if r.followup == 7 else "Final follow-up" if r.followup else "After due date" if r.type == "after_due" else "Manual" }}</dt>
   <dd>
     {%- if r.status == "sent" %}Sent {{ (r.sent_at or r.scheduled_for)|local }}
     {%- elif r.status == "pending" and r.attempts %}Attempt {{ r.attempts }} failed, trying again at {{ r.scheduled_for|local }}
     {%- elif r.status == "pending" and r.scheduled_for <= now_iso %}Due now, goes out at the next run
-    {%- elif r.status == "pending" %}Scheduled for {{ r.scheduled_for|local }}
+    {%- elif r.status == "pending" %}Scheduled for {{ r.scheduled_for|local }}{% if r.sent_at %}. Last one sent {{ r.sent_at|local }}{% endif %}
     {%- elif r.status == "cancelled" %}Cancelled, was scheduled for {{ r.scheduled_for|local }}
     {%- elif r.last_error == in_flight %}<span class="tag coral">Unknown</span> PayDay stopped while sending this, so it may or may not have gone out. Check your Sent folder, then use Send reminder now if needed.
     {%- else %}<span class="tag coral">Failed</span> after {{ r.attempts }} attempts. Check your email settings, then use Send reminder now.{% endif %}

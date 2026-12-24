@@ -7,7 +7,9 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL DEFAULT '',
   time_zone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
   created_at TEXT NOT NULL,
-  payment_details TEXT NOT NULL DEFAULT ''  -- how the client can pay; added to every reminder
+  payment_details TEXT NOT NULL DEFAULT '',  -- how the client can pay; added to every reminder
+  followup_7 TEXT NOT NULL DEFAULT '',  -- the follow-up texts; empty means the default wording
+  followup_14 TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS invoices (
@@ -34,7 +36,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed', 'cancelled')),
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  followup INTEGER NOT NULL DEFAULT 0  -- on the after_due row: 0, then 7 and 14 as it moves to each follow-up
 );
 -- R3: one scheduled reminder per invoice and type; manual sends may repeat.
 CREATE UNIQUE INDEX IF NOT EXISTS reminders_one_per_type

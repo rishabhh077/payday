@@ -875,9 +875,9 @@ def build_message(user, inv, kind, body=None, attachment=None):
     subject = (f"Reminder: invoice of {inv['currency']} {amount} is due on {due}" if kind == "before_due"
                else f"Invoice of {inv['currency']} {amount} was due on {due}")
     subject = {"followup_7": "Following up: ", "followup_14": "Final reminder: "}.get(kind, "") + subject
-    text =with_payment_details(fill(body or DEFAULT_TEMPLATES[kind], inv["client_name"], amount, inv["currency"], due),
+    text = with_payment_details(fill(body or DEFAULT_TEMPLATES[kind], inv["client_name"], amount, inv["currency"], due),
                                 user["payment_details"])
-    sign =user["name"] or user["email"]
+    sign = user["name"] or user["email"]
     msg = EmailMessage()
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=sender_domain())
@@ -1393,7 +1393,7 @@ def settings():
         if v["time_zone"] not in available_timezones():
             errors["time_zone"] = "Choose a time zone from the list, like Asia/Kolkata."
         for kind in ALL_KINDS:
-            unknown =sorted(set(re.findall(r"\{(\w+)\}", v[kind])) - set(VARIABLES))
+            unknown = sorted(set(re.findall(r"\{(\w+)\}", v[kind])) - set(VARIABLES))
             if len(v[kind]) > 2000:
                 errors[kind] = "Keep this under 2000 characters."
             elif unknown:

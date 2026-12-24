@@ -1323,7 +1323,9 @@ def delete(invoice_id):
     get_invoice(invoice_id)
     db = get_db()
     # F4: an invoice with sent reminders is archived, never deleted.
-    sent = db.execute("SELECT COUNT(*) FROM reminders WHERE invoice_id=? AND sent_at IS NOT NULL", (invoice_id,)).fetchone()[0]
+    # sent_at: a row that has sent once and moved on to a follow-up is pending again, not 'sent'.
+    sent = db.execute("SELECT COUNT(*) FROM reminders WHERE invoice_id=? AND (status='sent' OR sent_at IS NOT NULL)",
+                      (invoice_id,)).fetchone()[0]
     if sent:
         return archive(invoice_id)
     db.execute("DELETE FROM invoices WHERE id=? AND user_id=?", (invoice_id, g.user["id"]))

@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS reminder_attempts (
 );
 CREATE INDEX IF NOT EXISTS reminder_attempts_by_reminder ON reminder_attempts (reminder_id);
 
+-- One row per reminder email in the last 24 hours, for the daily limits. Not tied to the invoice, so deleting an
+-- invoice does not free up room. Old rows are deleted as new ones arrive.
+CREATE TABLE IF NOT EXISTS sends (
+  user_id INTEGER NOT NULL,
+  sent_at TEXT NOT NULL
+);
+
 -- Sign-in codes sent by email. One row per request, for every typed email (code_hash is NULL when no code was
 -- sent), so the hourly limit looks the same whether or not an account exists. Old rows are deleted as new ones arrive.
 CREATE TABLE IF NOT EXISTS login_codes (

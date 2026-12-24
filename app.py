@@ -924,23 +924,50 @@ def log_attempt(db, reminder_id, at, to_addr, error):
 IN_FLIGHT = "PayDay stopped while sending this reminder, so it may or may not have gone out."
 MAX_ATTEMPTS = 3  # R6: the first try plus two retries
 RETRY_DELAY = timedelta(hours=1)
+PER_ACCOUNT_DAILY = 20  # reminder emails one account can send in 24 hours
+ALL_DAILY = 200  # all accounts together: the rest of Brevo's free 300 a day stays for sign-in codes
+
+
+def take_send_slot(db, user_id, at):
+    """Count one reminder email against the last 24 hours. Returns why it may not go now, or None when it may."""
+    if POSTGRES:
+        # Senders running at once must not all see room for one more. On SQLite the DELETE's write lock does this.
+        db.execute("SELECT pg_advisory_xact_lock(7340252)")
+    day_ago = (datetime.fromisoformat(at) - timedelta(days=1)).isoformat(timespec="seconds")
+    db.execute("DELETE FROM sends WHERE sent_at <= ?", (day_ago,))
+    mine, everyone = db.execute("SELECT COUNT(CASE WHEN user_id=? THEN 1 END), COUNT(*) FROM sends", (user_id,)).fetchone()
+    why = None
+    if mine >= PER_ACCOUNT_DAILY:
+        why = f"Daily limit reached: one account can send {PER_ACCOUNT_DAILY} reminder emails in 24 hours."
+    elif everyone >= ALL_DAILY:
+        why = "PayDay has reached its email limit for today."
+    else:
+        db.execute("INSERT INTO sends (user_id, sent_at) VALUES (?,?)", (user_id, at))
+    db.commit()
+    return why
 
 
 def send_due_reminders(db=None, at=None, only_id=None, limit=None):
     """Send every pending reminder whose time has come. Returns (sent, failed attempts).
 
-    A failed attempt is retried an hour later until MAX_ATTEMPTS, then marked failed. `at` is for tests;
-    `only_id` sends just that one reminder (used by the manual send); `limit` leaves the rest for the next run."""
+    A failed attempt is retried an hour later until MAX_ATTEMPTS, then marked failed. A reminder over the daily
+    limit waits without using an attempt. `at` is for tests; `only_id` sends just that one reminder (used by the
+    manual send); `limit` is the most emails to try, leaving the rest for the next run."""
     t = at or now()
     own = db is None
     db = db or connect()
     sent = failed = 0
     try:
         due = db.execute(
-            "SELECT r.id, r.type, r.attempts, r.invoice_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
+            "SELECT r.id, r.type, r.attempts, r.invoice_id, i.user_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
             "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (CAST(? AS BIGINT) IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
-        for r in due[:limit]:
+        tried, full = 0, set()  # emails tried in this run, and accounts with no room left
+        for r in due:
+            if limit is not None and tried >= limit:
+                break
+            if r["user_id"] in full:
+                continue  # already pushed back
             # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until
             # the outcome is recorded: if the process dies mid-send, it stays on the dashboard and is never resent.
             claimed = db.execute("UPDATE reminders SET attempts=attempts+1, status='failed', last_error=? "
@@ -961,6 +988,23 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
             try:
                 if not user:
                     raise SendError("Invoice has no owner.")
+                why = take_send_slot(db, user["id"], t)
+                if why:
+                    full.add(user["id"])
+                    if r["type"] == "manual" and not r["attempts"]:  # "send now" must not quietly mean "send tomorrow"
+                        db.execute("UPDATE reminders SET status='cancelled', attempts=0, last_error=? WHERE id=?",
+                                   (why, r["id"]))
+                    else:  # give the claim back
+                        db.execute("UPDATE reminders SET status='pending', attempts=? WHERE id=?", (r["attempts"], r["id"]))
+                    # Push back everything due for this account, so it cannot hold up other people's reminders.
+                    later = (datetime.fromisoformat(t) + RETRY_DELAY).isoformat(timespec="seconds")
+                    db.execute("UPDATE reminders SET scheduled_for=?, last_error=? WHERE status='pending' AND "
+                               "scheduled_for <= ? AND invoice_id IN (SELECT id FROM invoices WHERE user_id=?)",
+                               (later, why, t, user["id"]))
+                    db.commit()
+                    log.warning("reminders held, daily limit: user=%s", user["id"])
+                    continue
+                tried += 1
                 kind = template_kind(r["type"], inv, user)
                 attachment = db.execute("SELECT filename, mime, data FROM invoice_files WHERE invoice_id=?",
                                         (inv["id"],)).fetchone()
@@ -1268,6 +1312,8 @@ def remind(invoice_id):
     if row["status"] == "sent":
         flash(f"Reminder sent to {inv['client_email']}." if live_mode()
               else "Reminder sent. While PayDay is in test mode it goes to your own address, not the client's.")
+    elif row["status"] == "cancelled":
+        flash(f"The reminder did not send. {row['last_error']}")
     else:
         flash(f"The reminder did not send: {row['last_error']} PayDay will try again in an hour.")
     return redirect(url_for("invoice", invoice_id=invoice_id))

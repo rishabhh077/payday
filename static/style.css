@@ -195,6 +195,7 @@ input, textarea {
   font-variant-numeric: tabular-nums;
 }
 textarea { min-height: 15rem; resize: vertical; line-height: 1.5; }
+#payment_details { min-height: 7rem; }
 .preview { margin: 10px 0 0; padding: 14px 18px; border-radius: 16px; background: var(--water); font-size: 0.9375rem; white-space: pre-wrap; }
 .preview-label { margin: 14px 0 0; color: var(--ink-2); font-size: 0.875rem; }
 code { font: inherit; background: var(--water); padding: 1px 6px; border-radius: 6px; }

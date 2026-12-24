@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '',
   time_zone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  payment_details TEXT NOT NULL DEFAULT ''  -- how the client can pay; added to every reminder
 );
 
 CREATE TABLE IF NOT EXISTS invoices (

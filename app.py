@@ -193,6 +193,11 @@ def init_db():
                 db.execute("DROP TABLE IF EXISTS login_codes")  # short-lived codes; recreated below with the new columns
             with open(os.path.join(app.root_path, "schema.sql")) as f:
                 db.executescript(f.read())
+            try:  # databases made before the column
+                db.execute("ALTER TABLE users ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):
+                    raise
     finally:
         db.close()
 
@@ -832,13 +837,18 @@ def sender_domain():
 OPT_OUT = "If you would rather not get these reminders, reply to this email and let me know."
 
 
+def with_payment_details(text, details):
+    return f"{text}\n\nHow to pay:\n{details}" if details else text
+
+
 def build_message(user, inv, kind, body=None, attachment=None):
     due = date.fromisoformat(inv["due_date"]).strftime("%d %b %Y")
     amount = money_text(inv["amount"])
     subject = (f"Reminder: invoice of {inv['currency']} {amount} is due on {due}" if kind == "before_due"
                else f"Invoice of {inv['currency']} {amount} was due on {due}")
-    text = fill(body or DEFAULT_TEMPLATES[kind], inv["client_name"], amount, inv["currency"], due)
-    sign = user["name"] or user["email"]
+    text = with_payment_details(fill(body or DEFAULT_TEMPLATES[kind], inv["client_name"], amount, inv["currency"], due),
+                                user["payment_details"])
+    sign =user["name"] or user["email"]
     msg = EmailMessage()
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=sender_domain())
@@ -1333,8 +1343,10 @@ def settings():
     errors = {}
     if request.method == "POST":
         v = {"name": request.form.get("name", "").strip(), "time_zone": request.form.get("time_zone", "").strip()}
-        for kind in TEMPLATE_KINDS:
+        for kind in (*TEMPLATE_KINDS, "payment_details"):
             v[kind] = request.form.get(kind, "").replace("\r\n", "\n").strip()
+        if len(v["payment_details"]) > 500:
+            errors["payment_details"] = "Keep your payment details under 500 characters."
         if len(v["name"]) > 100:
             errors["name"] = "Keep your name under 100 characters."
         if v["time_zone"] not in available_timezones():
@@ -1347,7 +1359,8 @@ def settings():
                 errors[kind] = (f"{', '.join('{' + n + '}' for n in unknown)} is not a variable. "
                                 f"Use {', '.join('{' + n + '}' for n in VARIABLES)}.")
         if not errors:
-            db.execute("UPDATE users SET name=?, time_zone=? WHERE id=?", (v["name"], v["time_zone"], u["id"]))
+            db.execute("UPDATE users SET name=?, time_zone=?, payment_details=? WHERE id=?",
+                       (v["name"], v["time_zone"], v["payment_details"], u["id"]))
             for kind in TEMPLATE_KINDS:
                 if not v[kind] or v[kind] == DEFAULT_TEMPLATES[kind]:  # empty means "use the default"
                     db.execute("DELETE FROM templates WHERE user_id=? AND type=?", (u["id"], kind))
@@ -1366,12 +1379,13 @@ def settings():
 
 
 def saved_settings(db, u):
-    return {"name": u["name"], "time_zone": u["time_zone"], **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
+    return {"name": u["name"], "time_zone": u["time_zone"], "payment_details": u["payment_details"],
+            **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
 
 
 def render_settings(v, errors):
     shown = {k: v[k] or DEFAULT_TEMPLATES[k] for k in TEMPLATE_KINDS}
-    previews = {k: fill(shown[k], *SAMPLE) for k in TEMPLATE_KINDS}
+    previews = {k: with_payment_details(fill(shown[k], *SAMPLE), v["payment_details"]) for k in TEMPLATE_KINDS}
     return render_template("settings.html", v=v, errors=errors, previews=previews,
                            zones=sorted(available_timezones()), variables=VARIABLES,
                            live=live_mode()), 400 if errors else 200

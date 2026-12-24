@@ -39,7 +39,13 @@
     <datalist id="zones">{% for z in zones %}<option value="{{ z }}">{% endfor %}</datalist>
     {% if errors.get('time_zone') %}<p class="error" id="time_zone-error">{{ errors['time_zone'] }}</p>{% endif %}
   </div>
-  <p class="hint">In these texts you can use {% for n in variables %}<code>{{ '{' ~ n ~ '}' }}</code>{{ ", " if not loop.last }}{% endfor %}. Clear a box to go back to the default text.</p>
+  <div class="field">
+    <label for="payment_details">How to pay you <span class="hint">Optional. Added to every reminder.</span></label>
+    <textarea id="payment_details" name="payment_details" maxlength="500" placeholder="Your UPI ID, bank details or a payment link"
+      {% if errors.get('payment_details') %}aria-invalid="true" aria-describedby="payment_details-error"{% endif %}>{{ v.payment_details }}</textarea>
+    {% if errors.get('payment_details') %}<p class="error" id="payment_details-error">{{ errors['payment_details'] }}</p>{% endif %}
+  </div>
+  <p class="hint">In these texts you can use{% for n in variables %}<code>{{ '{' ~ n ~ '}' }}</code>{{ ", " if not loop.last }}{% endfor %}. Clear a box to go back to the default text.</p>
   {{ text("before_due", "Reminder 3 days before the due date") }}
   {{ text("after_due", "Reminder 1 day after the due date") }}
   <div class="actions">

@@ -639,13 +639,84 @@ def test_payment_details_go_on_every_reminder():
     assert "How to pay:" in c.get("/settings").get_data(as_text=True)  # the preview shows it too
 
 
-def test_users_table_without_payment_details_is_upgraded():
+def test_a_database_from_before_the_newer_columns_is_upgraded():
     db = payday.connect()
-    db.execute("ALTER TABLE users DROP COLUMN payment_details")
+    for table, column in (("users", "payment_details"), ("users", "followup_7"), ("users", "followup_14"),
+                          ("reminders", "followup")):
+        db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     db.commit()
     db.close()
     payday.init_db()
-    assert rows("SELECT payment_details FROM users LIMIT 1")[0][0] == ""
+    assert list(rows("SELECT payment_details, followup_7, followup_14 FROM users LIMIT 1")[0]) == ["", "", ""]
+    assert rows("SELECT followup FROM reminders LIMIT 1")[0][0] == 0
+
+
+def test_follow_ups_chase_an_unpaid_invoice_and_then_stop():
+    c = client("chase@example.com")
+    assert post(c, "/settings", **{**SETTINGS, "followup_14": "Last call, {client_name}."}).status_code == 302
+    inv = _post_invoice(c, "2099-06-10")
+    _make_due(inv, "none")  # clears other tests' leftovers
+    box = _Outbox()
+    assert _run(box, "2099-06-11T05:00:00+00:00") == (1, 0)  # 10:30 in Kolkata, the day after
+    row = _reminders(inv)["after_due"]
+    assert (row["status"], row["followup"], row["scheduled_for"]) == ("pending", 7, "2099-06-17T04:30:00+00:00")
+    assert _run(box, "2099-06-16T05:00:00+00:00") == (0, 0)
+    assert _run(box, "2099-06-17T05:00:00+00:00") == (1, 0)
+    assert _run(box, "2099-06-24T05:00:00+00:00") == (1, 0)
+    assert _run(box, "2099-07-30T05:00:00+00:00") == (0, 0)  # three after the due date, then it stops
+    assert _reminders(inv)["after_due"]["status"] == "sent"
+    assert "Following up: " in box.msgs[1]["Subject"] and "Final reminder: " in box.msgs[2]["Subject"]
+    assert "Last call, Rem." in box.msgs[2].get_content()
+
+
+def test_follow_ups_are_spaced_out_on_an_old_invoice_and_follow_its_changes():
+    c = client("old-invoice@example.com")
+    inv = _post_invoice(c, "2020-01-10")
+    _make_due(inv, "none")
+    saved = _with_outbox(_Outbox())
+    try:
+        assert payday.send_due_reminders() == (1, 0)
+        assert payday.send_due_reminders() == (0, 0)  # the follow-ups do not all go at once
+    finally:
+        payday.smtp_send = saved
+    row = _reminders(inv)["after_due"]
+    soonest = (payday.datetime.now(payday.timezone.utc) + timedelta(days=5)).isoformat(timespec="seconds")
+    assert row["followup"] == 7 and row["scheduled_for"] > soonest
+    post(c, f"/invoices/{inv}/edit", **{**GOOD, "due_date": "2020-01-10"})  # an edit that keeps the date
+    assert _reminders(inv)["after_due"]["scheduled_for"] == row["scheduled_for"]
+    r = c.post(f"/invoices/{inv}/remind", data={"_csrf": "t"}, follow_redirects=True)
+    assert "in the last hour" in r.get_data(as_text=True)  # the automatic one counts
+    post(c, f"/invoices/{inv}/delete")  # mail has gone out, so it is archived, and the follow-up is cancelled
+    assert rows("SELECT status FROM invoices WHERE id=?", inv)[0][0] == "archived"
+    assert _reminders(inv)["after_due"]["status"] == "cancelled"
+    post(c, f"/invoices/{inv}/reopen")
+    assert _reminders(inv)["after_due"]["scheduled_for"] == row["scheduled_for"]
+    post(c, f"/invoices/{inv}/edit", **{**GOOD, "due_date": "2099-06-10"})  # more time agreed: start over, gently
+    row = _reminders(inv)["after_due"]
+    assert (row["followup"], row["scheduled_for"]) == (0, "2099-06-11T04:30:00+00:00")
+
+
+def test_a_second_run_during_a_send_does_not_fire_the_follow_up_too():
+    c = client("race@example.com")
+    a, b = _post_invoice(c, "2020-01-10"), _post_invoice(c, "2020-01-10")
+    db = payday.connect()
+    db.execute("UPDATE reminders SET status='cancelled' WHERE status='pending' AND invoice_id NOT IN (?, ?)", (a, b))
+    db.commit()
+    db.close()
+    box, real_build = _Outbox(), payday.build_message
+
+    def with_another_run(*args):
+        payday.build_message = real_build
+        payday.send_due_reminders()  # takes the other invoice and moves it on to its follow-up
+        return real_build(*args)
+
+    saved = _with_outbox(box)
+    payday.build_message = with_another_run
+    try:
+        payday.send_due_reminders()
+    finally:
+        payday.build_message, payday.smtp_send = real_build, saved
+    assert len(box.msgs) == 2  # one for each invoice
 
 
 def test_scheduler_runs_every_round_and_survives_a_failed_run():

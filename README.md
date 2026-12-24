@@ -9,7 +9,8 @@ Built in eighteen phases, plus a security pass. **All of them are done.** Phase 
 Notes on reminders:
 
 - Saving an open invoice creates two reminder records: 3 days before the due date and 1 day after, both at 10:00 in the user's time zone.
-- Changing the due date moves the pending reminders. Marking an invoice paid or archiving it cancels them. Deleting it removes them.
+- **Follow-ups.** While the invoice stays unpaid, the after-due record then moves on to a follow-up 7 days after the due date and a final, firmer one at 14. Each goes at least 6 days after the one before, so an old invoice does not get all three at once. After the final one nothing more is sent automatically.
+- Changing the due date moves the pending reminders; a new date after the last reminder went out starts the chasing over. Marking an invoice paid or archiving it cancels them. An invoice that has had a reminder is archived rather than deleted.
 - A "before due" reminder whose time has already passed is not created. An "after due" reminder is always created, so an invoice entered already overdue gets one as soon as sending exists.
 - Every create, reschedule and cancel is written to the log, and each invoice page lists its reminders. 
 - A reminder re-reads its invoice just before it is sent: if the invoice is now paid, archived or deleted, the reminder is cancelled, not mailed. A reminder that failed for good stays failed after you change the due date or time zone; only "Send reminder now" tries it again.
@@ -49,7 +50,7 @@ Notes on accounts:
 
 Notes on settings and reminder text:
 
-- **Settings** holds your name (it signs each reminder), your time zone (reminders go out at 10:00 there), and the two reminder texts. Changing the time zone moves the pending reminders to 10:00 in the new zone.
+- **Settings** holds your name (it signs each reminder), your time zone (reminders go out at 10:00 there), and the four reminder texts (before, after, and the two follow-ups). Changing the time zone moves the pending reminders to 10:00 in the new zone.
 - Each text can use `{client_name}`, `{amount}`, `{currency}` and `{due_date}`. Any other `{word}` is refused when you save. Below each box you see how it reads for an example invoice. Clear a box to go back to the default wording.
 - **Send reminder now** (on an open invoice) sends one straight away, logged like the others, and shown in the invoice's reminder list as "Manual". It uses the "before" wording until the due date has passed, and the "after" wording from then on. A failed manual send is retried like any other.
 - While PayDay is in test mode, every email, manual ones included, goes to your own address and not the client's.

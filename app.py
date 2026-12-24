@@ -193,11 +193,15 @@ def init_db():
                 db.execute("DROP TABLE IF EXISTS login_codes")  # short-lived codes; recreated below with the new columns
             with open(os.path.join(app.root_path, "schema.sql")) as f:
                 db.executescript(f.read())
-            try:  # databases made before the column
-                db.execute("ALTER TABLE users ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''")
-            except sqlite3.OperationalError as e:
-                if "duplicate column" not in str(e):
-                    raise
+            for change in ("users ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''",
+                           "users ADD COLUMN followup_7 TEXT NOT NULL DEFAULT ''",
+                           "users ADD COLUMN followup_14 TEXT NOT NULL DEFAULT ''",
+                           "reminders ADD COLUMN followup INTEGER NOT NULL DEFAULT 0"):
+                try:  # databases made before the column
+                    db.execute(f"ALTER TABLE {change}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):
+                        raise
     finally:
         db.close()
 
@@ -729,6 +733,15 @@ def parse_invoice(form):
 
 REMINDER_DAYS = {"before_due": -3, "after_due": 1}  # days relative to the due date
 REMINDER_HOUR = 10  # 10:00 in the freelancer's time zone
+FOLLOWUP_DAYS = (7, 14)  # later reminders, in days after the due date, while the invoice stays unpaid
+FOLLOWUP_GAP = 6  # days: never closer than this to the reminder before, however old the invoice already was
+
+
+def followup_time(due_date, days, tz, last_sent):
+    """10:00 on the follow-up's day, but at least FOLLOWUP_GAP days after the reminder before it went out."""
+    earliest = datetime.fromisoformat(last_sent).astimezone(tz).date() + timedelta(days=FOLLOWUP_GAP)
+    day = max(date.fromisoformat(due_date) + timedelta(days=days), earliest)
+    return datetime.combine(day, time(REMINDER_HOUR), tzinfo=tz).astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def schedule_for(due_date, kind, tz):
@@ -751,15 +764,19 @@ def sync_reminders(db, invoice_id, due_date, tz):
             continue  # sent, or may have been sent: never put it back in the queue
         if row and row["status"] == "failed":
             continue  # gave up after MAX_ATTEMPTS: only an explicit "Send reminder now" retries it, never a reschedule
+        followup = 0
+        if row and row["followup"] and date.fromisoformat(due_date) < datetime.fromisoformat(row["sent_at"]).astimezone(tz).date():
+            followup = row["followup"]  # still chasing. A due date moved past the last reminder starts over instead.
+            want = followup_time(due_date, followup, tz, row["sent_at"])
         if row is None:
             if want:
                 db.execute("INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) VALUES (?,?,?,?)",
                            (invoice_id, kind, want, ts))
                 log.info("reminder created: invoice=%s type=%s scheduled_for=%s", invoice_id, kind, want)
         elif want:
-            if row["status"] != "pending" or row["scheduled_for"] != want:
-                db.execute("UPDATE reminders SET scheduled_for=?, status='pending', attempts=0, last_error=NULL WHERE id=?",
-                           (want, row["id"]))
+            if row["status"] != "pending" or row["scheduled_for"] != want or row["followup"] != followup:
+                db.execute("UPDATE reminders SET scheduled_for=?, followup=?, status='pending', attempts=0, last_error=NULL "
+                           "WHERE id=?", (want, followup, row["id"]))
                 log.info("reminder rescheduled: invoice=%s type=%s scheduled_for=%s", invoice_id, kind, want)
         elif row["status"] == "pending":
             db.execute("UPDATE reminders SET status='cancelled' WHERE id=?", (row["id"],))
@@ -794,6 +811,8 @@ def money_text(minor):
 
 
 TEMPLATE_KINDS = ("before_due", "after_due")
+FOLLOWUP_KINDS = tuple(f"followup_{d}" for d in FOLLOWUP_DAYS)
+ALL_KINDS = TEMPLATE_KINDS + FOLLOWUP_KINDS
 VARIABLES = ("client_name", "amount", "currency", "due_date")
 DEFAULT_TEMPLATES = {
     "before_due": ("Hi {client_name},\n\nA friendly reminder that my invoice of {currency} {amount} is due on "
@@ -801,6 +820,12 @@ DEFAULT_TEMPLATES = {
     "after_due": ("Hi {client_name},\n\nMy invoice of {currency} {amount} was due on {due_date} and I have not yet "
                   "seen the payment.\n\nCould you let me know when to expect it? If you have already paid, thank "
                   "you, and please ignore this note."),
+    "followup_7": ("Hi {client_name},\n\nI am following up on my invoice of {currency} {amount}, which was due on "
+                   "{due_date} and is still unpaid.\n\nPlease send the payment this week, or reply with the date I can "
+                   "expect it. If you have already paid, thank you, and please ignore this note."),
+    "followup_14": ("Hi {client_name},\n\nThis is my final reminder about my invoice of {currency} {amount}, which was "
+                    "due on {due_date} and is now well overdue.\n\nPlease pay within 3 days, or reply today so we can "
+                    "agree on a date. If you have already paid, please send me the transaction details."),
 }
 
 
@@ -811,8 +836,11 @@ def fill(body, client_name, amount, currency, due_date):
 
 
 def template_body(db, user_id, kind):
-    row = db.execute("SELECT body FROM templates WHERE user_id=? AND type=?", (user_id, kind)).fetchone()
-    return row["body"] if row else DEFAULT_TEMPLATES[kind]
+    if kind in FOLLOWUP_KINDS:  # on the user's row: the templates table only allows the first two kinds
+        row = db.execute(f"SELECT {kind} AS body FROM users WHERE id=?", (user_id,)).fetchone()
+    else:
+        row = db.execute("SELECT body FROM templates WHERE user_id=? AND type=?", (user_id, kind)).fetchone()
+    return (row["body"] if row else "") or DEFAULT_TEMPLATES[kind]
 
 
 def template_kind(reminder_type, inv, user):
@@ -846,9 +874,10 @@ def build_message(user, inv, kind, body=None, attachment=None):
     amount = money_text(inv["amount"])
     subject = (f"Reminder: invoice of {inv['currency']} {amount} is due on {due}" if kind == "before_due"
                else f"Invoice of {inv['currency']} {amount} was due on {due}")
+    subject = {"followup_7": "Following up: ", "followup_14": "Final reminder: "}.get(kind, "") + subject
     text = with_payment_details(fill(body or DEFAULT_TEMPLATES[kind], inv["client_name"], amount, inv["currency"], due),
                                 user["payment_details"])
-    sign =user["name"] or user["email"]
+    sign = user["name"] or user["email"]
     msg = EmailMessage()
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=sender_domain())
@@ -969,7 +998,8 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
     sent = failed = 0
     try:
         due = db.execute(
-            "SELECT r.id, r.type, r.attempts, r.invoice_id, i.user_id FROM reminders r JOIN invoices i ON i.id=r.invoice_id "
+            "SELECT r.id, r.type, r.attempts, r.invoice_id, r.followup, i.user_id FROM reminders r "
+            "JOIN invoices i ON i.id=r.invoice_id "
             "WHERE r.status='pending' AND i.status='open' AND r.scheduled_for <= ? AND (CAST(? AS BIGINT) IS NULL OR r.id = ?) "
             "ORDER BY r.scheduled_for", (t, only_id, only_id)).fetchall()
         tried, full = 0, set()  # emails tried in this run, and accounts with no room left
@@ -980,8 +1010,10 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                 continue  # already pushed back
             # Claim the row first, so two overlapping runs cannot both send it. It is marked failed-in-flight until
             # the outcome is recorded: if the process dies mid-send, it stays on the dashboard and is never resent.
+            # scheduled_for: a run that listed this row before another moved it on to its follow-up must not claim it.
             claimed = db.execute("UPDATE reminders SET attempts=attempts+1, status='failed', last_error=? "
-                                 "WHERE id=? AND status='pending' AND attempts=?", (IN_FLIGHT, r["id"], r["attempts"])).rowcount
+                                 "WHERE id=? AND status='pending' AND attempts=? AND scheduled_for <= ?",
+                                 (IN_FLIGHT, r["id"], r["attempts"], t)).rowcount
             db.commit()
             if not claimed:
                 continue
@@ -1015,7 +1047,7 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                     log.warning("reminders held, daily limit: user=%s", user["id"])
                     continue
                 tried += 1
-                kind = template_kind(r["type"], inv, user)
+                kind = f"followup_{r['followup']}" if r["followup"] else template_kind(r["type"], inv, user)
                 attachment = db.execute("SELECT filename, mime, data FROM invoice_files WHERE invoice_id=?",
                                         (inv["id"],)).fetchone()
                 msg = build_message(user, inv, kind, template_body(db, user["id"], kind), attachment)
@@ -1047,7 +1079,14 @@ def send_due_reminders(db=None, at=None, only_id=None, limit=None):
                 db.commit()
                 failed += 1
                 continue
-            db.execute("UPDATE reminders SET status='sent', sent_at=?, last_error=NULL WHERE id=?", (t, r["id"]))
+            later_days = next((d for d in FOLLOWUP_DAYS if d > r["followup"]), None) if r["type"] == "after_due" else None
+            if later_days:  # the same row moves on to the next follow-up, unless the invoice was just settled
+                db.execute("UPDATE reminders SET status=CASE WHEN EXISTS (SELECT 1 FROM invoices WHERE id=? AND "
+                           "status='open') THEN 'pending' ELSE 'cancelled' END, followup=?, scheduled_for=?, sent_at=?, "
+                           "attempts=0, last_error=NULL WHERE id=?",
+                           (r["invoice_id"], later_days, followup_time(inv["due_date"], later_days, tz_of(user), t), t, r["id"]))
+            else:
+                db.execute("UPDATE reminders SET status='sent', sent_at=?, last_error=NULL WHERE id=?", (t, r["id"]))
             log_attempt(db, r["id"], t, to_addr, None)
             db.commit()
             log.info("reminder sent: invoice=%s type=%s outcome=sent", r["invoice_id"], r["type"])
@@ -1113,7 +1152,7 @@ def dashboard():
     overdue = [r for r in rows if r["days"] < 0]
     # A reminder that failed on an invoice that is no longer open is moot, so only open invoices count.
     failed = [dict(r) for r in db.execute(
-        "SELECT r.type, r.attempts, r.last_error, i.id AS invoice_id, i.client_name, i.currency, i.amount "
+        "SELECT r.type, r.followup, r.attempts, r.last_error, i.id AS invoice_id, i.client_name, i.currency, i.amount "
         "FROM reminders r JOIN invoices i ON i.id = r.invoice_id "
         "WHERE i.user_id = ? AND i.status = 'open' AND r.status = 'failed' ORDER BY r.scheduled_for", (g.user["id"],))]
     # Reminders an hour past their time mean nothing is sending them: the scheduled job is off or failing.
@@ -1284,7 +1323,9 @@ def delete(invoice_id):
     get_invoice(invoice_id)
     db = get_db()
     # F4: an invoice with sent reminders is archived, never deleted.
-    sent = db.execute("SELECT COUNT(*) FROM reminders WHERE invoice_id=? AND status='sent'", (invoice_id,)).fetchone()[0]
+    # sent_at: a row that has sent once and moved on to a follow-up is pending again, not 'sent'.
+    sent = db.execute("SELECT COUNT(*) FROM reminders WHERE invoice_id=? AND (status='sent' OR sent_at IS NOT NULL)",
+                      (invoice_id,)).fetchone()[0]
     if sent:
         return archive(invoice_id)
     db.execute("DELETE FROM invoices WHERE id=? AND user_id=?", (invoice_id, g.user["id"]))
@@ -1310,7 +1351,7 @@ def remind(invoice_id):
     added = db.execute(
         "INSERT INTO reminders (invoice_id, type, scheduled_for, created_at) SELECT ?, 'manual', ?, ? "
         "WHERE NOT EXISTS (SELECT 1 FROM reminders WHERE invoice_id=? AND "
-        "((type='manual' AND created_at > ?) OR (status='sent' AND sent_at > ?))) RETURNING id",
+        "((type='manual' AND created_at > ?) OR sent_at > ?)) RETURNING id",
         (invoice_id, t, t, invoice_id, hour_ago, hour_ago)).fetchone()
     db.commit()
     if not added:
@@ -1343,7 +1384,7 @@ def settings():
     errors = {}
     if request.method == "POST":
         v = {"name": request.form.get("name", "").strip(), "time_zone": request.form.get("time_zone", "").strip()}
-        for kind in (*TEMPLATE_KINDS, "payment_details"):
+        for kind in (*ALL_KINDS, "payment_details"):
             v[kind] = request.form.get(kind, "").replace("\r\n", "\n").strip()
         if len(v["payment_details"]) > 500:
             errors["payment_details"] = "Keep your payment details under 500 characters."
@@ -1351,7 +1392,7 @@ def settings():
             errors["name"] = "Keep your name under 100 characters."
         if v["time_zone"] not in available_timezones():
             errors["time_zone"] = "Choose a time zone from the list, like Asia/Kolkata."
-        for kind in TEMPLATE_KINDS:
+        for kind in ALL_KINDS:
             unknown = sorted(set(re.findall(r"\{(\w+)\}", v[kind])) - set(VARIABLES))
             if len(v[kind]) > 2000:
                 errors[kind] = "Keep this under 2000 characters."
@@ -1359,8 +1400,9 @@ def settings():
                 errors[kind] = (f"{', '.join('{' + n + '}' for n in unknown)} is not a variable. "
                                 f"Use {', '.join('{' + n + '}' for n in VARIABLES)}.")
         if not errors:
-            db.execute("UPDATE users SET name=?, time_zone=?, payment_details=? WHERE id=?",
-                       (v["name"], v["time_zone"], v["payment_details"], u["id"]))
+            db.execute("UPDATE users SET name=?, time_zone=?, payment_details=?, followup_7=?, followup_14=? WHERE id=?",
+                       (v["name"], v["time_zone"], v["payment_details"],
+                        *("" if v[k] == DEFAULT_TEMPLATES[k] else v[k] for k in FOLLOWUP_KINDS), u["id"]))
             for kind in TEMPLATE_KINDS:
                 if not v[kind] or v[kind] == DEFAULT_TEMPLATES[kind]:  # empty means "use the default"
                     db.execute("DELETE FROM templates WHERE user_id=? AND type=?", (u["id"], kind))
@@ -1380,12 +1422,12 @@ def settings():
 
 def saved_settings(db, u):
     return {"name": u["name"], "time_zone": u["time_zone"], "payment_details": u["payment_details"],
-            **{k: template_body(db, u["id"], k) for k in TEMPLATE_KINDS}}
+            **{k: template_body(db, u["id"], k) for k in ALL_KINDS}}
 
 
 def render_settings(v, errors):
-    shown = {k: v[k] or DEFAULT_TEMPLATES[k] for k in TEMPLATE_KINDS}
-    previews = {k: with_payment_details(fill(shown[k], *SAMPLE), v["payment_details"]) for k in TEMPLATE_KINDS}
+    shown = {k: v[k] or DEFAULT_TEMPLATES[k] for k in ALL_KINDS}
+    previews = {k: with_payment_details(fill(shown[k], *SAMPLE), v["payment_details"]) for k in ALL_KINDS}
     return render_template("settings.html", v=v, errors=errors, previews=previews,
                            zones=sorted(available_timezones()), variables=VARIABLES,
                            live=live_mode()), 400 if errors else 200

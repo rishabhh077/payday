@@ -642,7 +642,7 @@ def test_payment_details_go_on_every_reminder():
 def test_a_database_from_before_the_newer_columns_is_upgraded():
     db = payday.connect()
     for table, column in (("users", "payment_details"), ("users", "followup_7"), ("users", "followup_14"),
-                          ("reminders", "followup")):
+                          ("reminders", "followup"), ("reminders", "warned")):
         db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     db.commit()
     db.close()
@@ -717,6 +717,51 @@ def test_a_second_run_during_a_send_does_not_fire_the_follow_up_too():
     finally:
         payday.build_message, payday.smtp_send = real_build, saved
     assert len(box.msgs) == 2  # one for each invoice
+
+
+def test_heads_up_tells_the_owner_once_before_each_reminder():
+    def execute(sql, *args):
+        db = payday.connect()
+        db.execute(sql, args)
+        db.commit()
+        db.close()
+
+    c = client("heads@example.com")
+    a, b = _post_invoice(c, "2099-06-10"), _post_invoice(c, "2099-06-10")
+    others = "UPDATE reminders SET status='cancelled' WHERE status='pending' AND invoice_id NOT IN (?, ?)"
+    execute(others, a, b)
+    execute("DELETE FROM sends")
+    box = _Outbox()
+    saved = _with_outbox(box)
+    os.environ["PAYDAY_BASE_URL"] = "https://pay.test"
+    try:
+        assert payday.send_heads_ups(at="2099-06-05T05:00:00+00:00") == 0  # more than a day ahead
+        assert payday.send_heads_ups(at="2099-06-06T05:00:00+00:00") == 1  # one email for both invoices
+        assert payday.send_heads_ups(at="2099-06-06T05:10:00+00:00") == 0  # and only once
+        m = box.msgs[-1]
+        assert m["To"] == "heads@example.com" and m["Subject"] == "PayDay will send 2 reminders soon"
+        assert f"https://pay.test/invoices/{a}\n" in m.get_content() and f"/invoices/{b}\n" in m.get_content()
+
+        post(c, f"/invoices/{b}/paid")  # a paid invoice is not listed
+        assert payday.send_heads_ups(at="2099-06-10T05:00:00+00:00") == 1
+        assert box.msgs[-1]["Subject"] == "PayDay will remind Rem soon" and f"/invoices/{b}" not in box.msgs[-1].get_content()
+        assert payday.send_due_reminders(at="2099-06-11T05:00:00+00:00") == (1, 0)
+        assert payday.send_heads_ups(at="2099-06-16T05:00:00+00:00") == 1  # the follow-up is a new reminder
+        post(c, f"/invoices/{a}/edit", **{**GOOD, "due_date": "2099-07-10"})
+        assert payday.send_heads_ups(at="2099-07-06T05:00:00+00:00") == 1  # so is a moved one
+
+        # The timer's address sends them too.
+        soon = (payday.datetime.now(payday.timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        execute("UPDATE reminders SET scheduled_for=?, warned=0 WHERE invoice_id=? AND type='after_due'", soon, a)
+        before = len(box.msgs)
+        os.environ["CRON_SECRET"] = "s3cret"
+        r = payday.app.test_client().get("/tasks/send-reminders", headers={"Authorization": "Bearer s3cret"})
+        assert r.get_json() == {"sent": 0, "failed": 0} and len(box.msgs) == before + 1
+    finally:
+        os.environ.pop("CRON_SECRET", None)
+        os.environ.pop("PAYDAY_BASE_URL", None)
+        payday.smtp_send = saved
+        execute("DELETE FROM sends")
 
 
 def test_scheduler_runs_every_round_and_survives_a_failed_run():

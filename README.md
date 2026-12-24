@@ -53,6 +53,7 @@ Notes on settings and reminder text:
 - Each text can use `{client_name}`, `{amount}`, `{currency}` and `{due_date}`. Any other `{word}` is refused when you save. Below each box you see how it reads for an example invoice. Clear a box to go back to the default wording.
 - **Send reminder now** (on an open invoice) sends one straight away, logged like the others, and shown in the invoice's reminder list as "Manual". It uses the "before" wording until the due date has passed, and the "after" wording from then on. A failed manual send is retried like any other.
 - While PayDay is in test mode, every email, manual ones included, goes to your own address and not the client's.
+- **How to pay you** (up to 500 characters: a UPI ID, bank details or a payment link) is added to every reminder under "How to pay:". PayDay only prints it; no money goes through PayDay.
 
 ## Put it online
 

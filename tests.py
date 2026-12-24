@@ -578,6 +578,51 @@ def test_manual_send_rules():
 
 # --- Polish 1: scheduler, late-reminder guard, reopen ---
 
+def test_daily_limits_hold_reminders_without_losing_them_or_blocking_others():
+    def execute(sql, *args):
+        db = payday.connect()
+        db.execute(sql, args)
+        db.commit()
+        db.close()
+
+    execute("DELETE FROM sends")  # other tests' emails
+    execute("UPDATE reminders SET status='cancelled' WHERE status='pending'")
+    heavy, light = client("limit1@example.com"), client("limit2@example.com")
+    a = [_post_invoice(heavy, "2099-06-10") for _ in range(4)]
+    b = [_post_invoice(light, "2099-06-10") for _ in range(2)]
+    for day, inv in enumerate(a + b, start=1):  # due in this order: the heavy account's first
+        execute("UPDATE reminders SET scheduled_for=? WHERE invoice_id=? AND type='after_due'",
+                f"2000-01-0{day}T00:00:00+00:00", inv)
+
+    def held(inv):
+        return _reminders(inv)["after_due"]
+
+    box = _Outbox()
+    saved = _with_outbox(box), payday.PER_ACCOUNT_DAILY, payday.ALL_DAILY
+    try:
+        payday.PER_ACCOUNT_DAILY, payday.ALL_DAILY = 2, 3
+        start = payday.now()
+        # The heavy account's held reminders do not use up the batch: the other account's first one still goes.
+        assert payday.send_due_reminders(limit=3) == (3, 0)
+        for inv in a[2:]:
+            assert held(inv)["status"] == "pending" and held(inv)["attempts"] == 0
+            assert held(inv)["scheduled_for"] > start and held(inv)["last_error"].startswith("Daily limit")
+        assert payday.send_due_reminders() == (0, 0)  # the overall limit holds the last one
+        assert "email limit for today" in held(b[1])["last_error"]
+        # Deleting a sent invoice frees no room, and "Send reminder now" says no instead of queueing.
+        post(heavy, f"/invoices/{a[0]}/delete")
+        r = heavy.post(f"/invoices/{a[3]}/remind", data={"_csrf": "t"}, follow_redirects=True)
+        assert "The reminder did not send. Daily limit reached" in r.get_data(as_text=True)
+        assert _reminders(a[3])["manual"]["status"] == "cancelled"
+        assert len(box.msgs) == 3
+        # A day later the held ones all go: nothing was lost.
+        tomorrow = (payday.datetime.now(payday.timezone.utc) + timedelta(hours=25)).isoformat(timespec="seconds")
+        assert payday.send_due_reminders(at=tomorrow) == (3, 0)
+    finally:
+        payday.smtp_send, payday.PER_ACCOUNT_DAILY, payday.ALL_DAILY = saved
+        execute("DELETE FROM sends")
+
+
 def test_scheduler_runs_every_round_and_survives_a_failed_run():
     calls = []
 
